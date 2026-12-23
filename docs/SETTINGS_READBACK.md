@@ -117,6 +117,37 @@ unresolved base fields, enum values, and FIR bytes remain intact. Apply
 validates only edited blocks and does not rewrite unrelated disabled blocks
 from assumed defaults. No snapshot re-encoder is provided.
 
+## Restoring a snapshot
+
+`restore.restore_snapshot(client, snapshot)` puts a unit back to a snapshot
+read from it earlier, byte for byte:
+
+```python
+from sinbosen_la548.client import Client
+from sinbosen_la548.restore import restore_snapshot
+
+with Client(ip) as client:
+    before = client.read_settings()
+    ...  # change anything
+    restore_snapshot(client, before)
+```
+
+- `snapshot` is a `DeviceSettings` as `read_settings()` returned it, or the
+  2464 bytes from `read_group()`. Settings edited after they were read are
+  refused.
+- It compares each control's stored bytes and re-sends the ones that differ
+  exactly as they are in the snapshot. That covers what the encoders refuse
+  (disabled factory compressors and limiters, with threshold +340 dB) and what
+  they would zero (`0x0080` in a factory limiter's unused ratio slot).
+- Mutes are written first and unmutes last. An output that is on both now and in
+  the snapshot is **not** muted while its other settings change.
+- It then reads the snapshot back and raises `RestoreIncomplete` unless it is
+  byte-identical. Channel names and unresolved bytes have no write, so a
+  difference there is reported, not repaired.
+- It returns the controls it wrote. After a lost link, call it again: only what
+  still differs is written.
+- FIR coefficient blocks and program slots are not part of a snapshot.
+
 ## Verification limits
 
 The decoder's unit tests use a recorded hardware snapshot, synthetic changes to

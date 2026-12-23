@@ -5,41 +5,35 @@ well-behaved unit would; each test then breaks it in one specific way."""
 import os
 import signal
 from collections.abc import Callable
-from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import SNAPSHOT, stored_at
 
-from hardware_test import restore, write_check
-from sinbosen_la548 import usb
+from hardware_test import write_check
+from sinbosen_la548 import restore, usb
 from sinbosen_la548.service import ControlKey, changes, controls, normalize_control, replace_control
 from sinbosen_la548.settings import DeviceSettings, decode_settings
-
-FIXTURE = Path(__file__).parent / "fixtures" / "read_group_sample.bin"
 
 Hook = Callable[["FakeUnit", ControlKey, object], bool]
 
 
-def _plain(value: object) -> object:
-    if is_dataclass(value) and not isinstance(value, type):
-        return tuple(getattr(value, f.name) for f in fields(value) if f.name != "raw")
-    return value
-
-
 class FakeUnit:
     def __init__(self, *, locked: bool = False, hook: Hook | None = None) -> None:
-        self.settings: DeviceSettings = decode_settings(FIXTURE.read_bytes())
+        self.stored = bytearray(SNAPSHOT)
         self.locked = locked
         self.hook = hook
         self.writes: list[tuple[ControlKey, object]] = []
-        # Stands in for snapshot bytes no decoded control covers.
-        self.undecoded = b"\x00"
         self.group_reads = 0
         self.link_up = True
         self.closed = 0
         # Replies still to be lost; -1 for all of them.
         self.lost_replies = 0
+
+    @property
+    def settings(self) -> DeviceSettings:
+        return decode_settings(bytes(self.stored))
 
     def answer(self) -> None:
         if self.lost_replies:
@@ -49,21 +43,24 @@ class FakeUnit:
     def close(self) -> None:
         self.closed += 1
 
-    def read_settings(self) -> DeviceSettings:
+    def read_settings(self, **kwargs: object) -> DeviceSettings:
         self.answer()
         return self.settings
 
     def read_group(self) -> bytes:
         self.answer()
-        # Changes exactly when a control's value does.
         self.group_reads += 1
-        return repr([(key, _plain(value)) for key, value in controls(self.settings).items()]).encode() + self.undecoded
+        return bytes(self.stored)
 
     def read_lock_state(self) -> SimpleNamespace:
         return SimpleNamespace(locked=self.locked)
 
     def store(self, key: ControlKey, value: object) -> None:
-        self.settings = replace_control(self.settings, key, normalize_control(key, value))
+        """`value` is a control's value, or the bytes a restore sends for it."""
+        if not isinstance(value, bytes):
+            value = getattr(normalize_control(key, value), "raw", b"") or restore._spec_for(key).codec.encode(
+                (key.channel, key.index, value) if key.block == "route" else value)
+        self.stored[stored_at(key)] = value[2:] if key.block == "route" else value
 
 
 def fake_write(client: FakeUnit, key: ControlKey, value: object) -> None:
@@ -75,7 +72,8 @@ def fake_write(client: FakeUnit, key: ControlKey, value: object) -> None:
 
 @pytest.fixture(autouse=True)
 def _writes_go_to_the_fake(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(restore, "write_control", fake_write)
+    monkeypatch.setattr(write_check, "write_control", fake_write)
+    monkeypatch.setattr(restore, "_write_stored", fake_write)
     monkeypatch.setattr(usb, "resolve_address", lambda address: address)
     monkeypatch.setattr(write_check, "RETRY_PAUSE_S", 0.0)
     monkeypatch.setattr(write_check, "RESTORE_LIMIT_S", 0.2)
@@ -310,7 +308,7 @@ def test_change_outside_the_decoded_controls_stops_the_run():
     # The first write also flips a snapshot byte that no control decodes.
     def hook(unit: FakeUnit, key: ControlKey, value: object) -> bool:
         if len(unit.writes) == 1:
-            unit.undecoded = b"\x01"
+            unit.stored[-1] ^= 1
         return False
 
     report = write_check.run(FakeUnit(hook=hook))
@@ -509,23 +507,14 @@ def test_a_network_unit_is_never_reopened(tmp_path):
     assert code == 1 and opened == ["192.0.2.1"]
 
 
-class SnapshotUnit(FakeUnit):
-    """Reads back a snapshot that decodes, as --restore needs."""
-
-    def read_group(self) -> bytes:
-        self.answer()
-        found = decode_settings(FIXTURE.read_bytes())
-        return found.raw if not changes(found, self.settings) else found.raw[:-1] + b"\xff"
-
-
 def _restore_file(unit: FakeUnit, path: Path, *extra: str) -> int:
     return write_check.main(["192.0.2.1", "--restore", str(path), *extra], connect=_Connected(unit, []))
 
 
 def test_restore_option_writes_a_backup_back(tmp_path, capsys):
     backup = tmp_path / "b.bin"
-    backup.write_bytes(FIXTURE.read_bytes())
-    unit = SnapshotUnit()
+    backup.write_bytes(SNAPSHOT)
+    unit = FakeUnit()
     unit.store(ControlKey(True, 7, "delay"), 7.0)
     unit.store(ControlKey(False, 3, "route", 7), not controls(unit.settings)[ControlKey(False, 3, "route", 7)])
     assert _restore_file(unit, backup) == 2 and unit.writes == []  # not without --amps-off
@@ -533,15 +522,15 @@ def test_restore_option_writes_a_backup_back(tmp_path, capsys):
 
     assert _restore_file(unit, backup, "--amps-off") == 0
     out = capsys.readouterr().out
-    assert not changes(decode_settings(FIXTURE.read_bytes()), unit.settings) and len(unit.writes) == 2
+    assert unit.stored == SNAPSHOT and len(unit.writes) == 2
     assert "| Output 8: delay | `7.0` |" in out and "byte-identical" in out
     assert backup.exists()
 
 
 def test_restore_option_reports_a_unit_that_ignores_it(tmp_path, capsys):
     backup = tmp_path / "b.bin"
-    backup.write_bytes(FIXTURE.read_bytes())
-    unit = SnapshotUnit(hook=lambda u, key, value: True)
+    backup.write_bytes(SNAPSHOT)
+    unit = FakeUnit(hook=lambda u, key, value: True)
     unit.store(ControlKey(True, 7, "delay"), 7.0)
     assert _restore_file(unit, backup, "--amps-off") == 2
     assert "NOT restored" in capsys.readouterr().err

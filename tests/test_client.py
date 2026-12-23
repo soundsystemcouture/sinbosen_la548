@@ -28,6 +28,36 @@ def test_read_device_id_fails_locally_without_sending():
     assert fake.calls == []
 
 
+def _meter_reply(**levels: float) -> bytes:
+    return struct.pack("<15f", *(levels.get(f"m{i}", -200.0) for i in range(12)), 0.0, 0.0, 0.0)
+
+
+def test_read_meters_splits_inputs_from_outputs():
+    client, fake = client_with_fake_transport()
+    fake.responses[Opcode.HAND_SHAKE] = _meter_reply(m0=-15.5, m3=-40.0, m4=-16.0, m11=-120.0)
+    meters = client.read_meters()
+    assert meters.inputs == (-15.5, -200.0, -200.0, -40.0)
+    assert meters.outputs == (-16.0, -200.0, -200.0, -200.0, -200.0, -200.0, -200.0, -120.0)
+    assert meters.raw == fake.responses[Opcode.HAND_SHAKE]
+    assert fake.calls == [(Opcode.HAND_SHAKE, b"", {})]
+
+
+@pytest.mark.parametrize("size", [0, 56, 64])
+def test_read_meters_rejects_wrong_payload_size(size):
+    client, fake = client_with_fake_transport()
+    fake.responses[Opcode.HAND_SHAKE] = bytes(size)
+    with pytest.raises(ValueError, match="expected 60 bytes"):
+        client.read_meters()
+
+
+def test_read_meters_is_refused_over_usb_without_sending():
+    client, fake = client_with_fake_transport()
+    fake.is_usb = True
+    with pytest.raises(NotImplementedError, match="no packet was sent"):
+        client.read_meters()
+    assert fake.calls == []
+
+
 def _program_name_payload(*names: str) -> bytes:
     values = list(names) + [f"User{i + 1}" for i in range(len(names), 30)]
     return b"".join(value.encode("utf-8").ljust(25, b"\x00") for value in values)

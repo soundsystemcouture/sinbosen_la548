@@ -171,11 +171,21 @@ and treats the link as down after **6 s** without a reply
 `Transport.link_up`. A USB link sends no `HandShake` at all (see "USB HID
 transport (LA448)").
 
-The request is empty. The reply carries a ~60-byte payload that decodes as
-a run of little-endian float32 values; the repeated value seen at rest
-(`00 00 48 c3`) is exactly **-200.0**, a usual metering silence floor. The
-payload is therefore taken to be per-channel signal-meter levels. The
-per-channel byte offsets are not mapped.
+The request is empty. The reply carries 60 bytes: 15 little-endian float32
+values, the unit's signal meters. `Client.read_meters()` returns them.
+
+| Index | Meter | Status |
+| --- | --- | --- |
+| 0, 1 | inputs A, B | **Confirmed on hardware**: each moved only with a tone on its own input |
+| 2, 3 | inputs C, D | Inferred from the pattern |
+| 4, 5 | outputs 1, 2 | **Confirmed on hardware**: with A routed to output 1 and B to output 2, each followed its own input's tone |
+| 6-11 | outputs 3-8 | Inferred: at rest, the two outputs with no route read -120 and the four routed from a silent input read -200 |
+| 12-14 | unknown | Always read 0.0 |
+
+A silent input also reads exactly -200.0 (`00 00 48 c3`). The values are in dB
+on the unit's own scale. How that scale relates to analog level, or to the
+compressor and limiter thresholds, has not been measured. The output meters
+are DSP levels: they can move while the analog output is silent.
 
 ### Connect sequence
 
@@ -968,7 +978,8 @@ no detection type).
 A factory limiter stores `0x0080` in its unused ratio slot (bytes 6-7), so
 the first limiter write replaces those bytes with 0. **Observed**: a factory
 limiter written this way read back as sent and reduced an 80 Hz tone by
-14.5 dB. The compressor's and expander's unused detection byte reads 0, and
+14.5 dB. `restore.restore_snapshot` puts the original bytes back (see
+[SETTINGS_READBACK.md](SETTINGS_READBACK.md), "Restoring a snapshot"). The compressor's and expander's unused detection byte reads 0, and
 the service refuses to overwrite any other value there.
 
 Topology matches the settings layout: the output block has a compressor
@@ -1411,6 +1422,8 @@ hardware). The client deliberately does not send it:
 - The snapshot does not carry FIR coefficients. They are restored
   separately, per channel, with 0xC9, which is now implemented and
   confirmed, so FIR restoration does not depend on 0xA8.
+- Nothing needs it: `restore.restore_snapshot` puts a snapshot back one
+  control at a time and checks the result.
 
 Keep 0xA8 unavailable until a typed, exact-restoring trial is designed.
 
@@ -1676,7 +1689,8 @@ These pitfalls produced false results during hardware testing:
 - Linkage (header byte 2): semantics and group mapping.
 - Version/machine-model byte: requests use 10 and replies have shown 10
   and 19; other values are unmapped.
-- HandShake reply: per-channel meter offsets.
+- HandShake reply: the meters of inputs C and D and outputs 3-8 are inferred,
+  not confirmed; values 12-14 and the relation to analog level are unknown.
 - Settings snapshot: many inner fields remain unresolved (for example two
   base-block bytes).
 - EQ slope values other than 0/1 for non-shelf types; Dynamic EQ types 3

@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 from .protocol import Frame, Opcode
@@ -55,6 +56,7 @@ _MIX_MATRIX_NUM_NAME_FIELDS = _MIX_MATRIX_INPUTS + _MIX_MATRIX_OUTPUTS
 _MIX_MATRIX_TABLE_LEN = _MIX_MATRIX_INPUTS * _MIX_MATRIX_OUTPUTS * 3
 _DA0408X_FIR_COEFFICIENT_COUNT = 512
 _DA0408X_FIR_COEFFICIENT_BYTES = _DA0408X_FIR_COEFFICIENT_COUNT * 4
+_METER_COUNT = 15  # float32 values in a HandShake reply
 
 
 def _require_index(value: int, label: str, count: int) -> None:
@@ -123,6 +125,15 @@ class LockState:
 
     def __repr__(self) -> str:
         return f"LockState(locked={self.locked}, pin={'*' * len(self.pin)})"
+
+
+@dataclass(frozen=True)
+class Meters:
+    """The unit's own signal meters, in dB on its own scale; see `Client.read_meters`."""
+
+    inputs: tuple[float, ...]
+    outputs: tuple[float, ...]
+    raw: bytes = field(repr=False)
 
 
 class Client:
@@ -262,6 +273,36 @@ class Client:
         locked = bool(frame.payload[0])
         pin = frame.payload[1:5].decode("ascii", errors="replace")
         return LockState(locked=locked, pin=pin)
+
+    def read_meters(self, *, timeout: float = 2.0) -> Meters:
+        """Read the unit's level meters: inputs A-D, then outputs 1-8.
+
+        They come in the HandShake (0xA1) reply the keepalive already
+        fetches; this sends one more and changes no setting. The value can be
+        up to one keepalive interval (180 ms) old. A meter with no signal
+        reads -120 or -200.
+
+        The positions of inputs A and B and outputs 1 and 2 are confirmed on
+        hardware; the other eight are inferred from the pattern
+        (docs/PROTOCOL.md, "Keepalive and meter levels"). How the scale
+        relates to analog level or to the dynamics thresholds has not been
+        measured. An output meter is a DSP level: it can move while the
+        analog output is silent.
+
+        Refused over USB, where a HandShake disables the front-panel volume
+        knob until the cable is replugged.
+        """
+        if self._transport.is_usb:
+            raise NotImplementedError(
+                "meters need a HandShake, which over USB disables the unit's front-panel volume knob; "
+                "no packet was sent"
+            )
+        payload = self._transport.request(Opcode.HAND_SHAKE, timeout=timeout).payload
+        if len(payload) != _METER_COUNT * 4:
+            raise ValueError(f"malformed HandShake reply: expected {_METER_COUNT * 4} bytes, got {len(payload)}")
+        levels = struct.unpack(f"<{_METER_COUNT}f", payload)
+        first_output, end = DA0408X.input_count, DA0408X.input_count + DA0408X.output_count
+        return Meters(inputs=levels[:first_output], outputs=levels[first_output:end], raw=payload)
 
     def set_mute(self, channel_id: int, muted: bool, *, output: bool = False, timeout: float = 2.0) -> Frame:
         """Mute/unmute one channel (opcode 0xA4, module_id=0, data_id=0).

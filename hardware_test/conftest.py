@@ -12,7 +12,8 @@ from collections.abc import Iterator
 
 import pytest
 
-from .restore import restore_settings
+from sinbosen_la548.restore import restore_snapshot
+
 from .rig import Rig
 
 
@@ -50,10 +51,10 @@ def la548_host() -> str:
 @pytest.fixture
 def rig(la548_host: str) -> Iterator[Rig]:
     """A connected rig whose settings are restored to the pre-test snapshot
-    afterwards, even when the test fails (see restore.py)."""
+    afterwards, even when the test fails."""
     with Rig.connect(la548_host) as r:
         baseline = r.client.read_settings()
         try:
             yield r
         finally:
-            restore_settings(r.client, baseline)
+            restore_snapshot(r.client, baseline)

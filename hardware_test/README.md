@@ -140,8 +140,8 @@ gitignored.
 ## The restore fixture
 
 Every test that uses the `rig` fixture starts from a `read_settings()`
-snapshot. Pass or fail, `restore.restore_settings` re-writes any control that
-changed and checks the readback, so a failure part-way through can't leave
+snapshot. Pass or fail, `sinbosen_la548.restore.restore_snapshot` re-writes any
+control that changed and checks that the readback is byte-identical, so a failure part-way through can't leave
 EQ, crossover, dynamics, FIR parameters or input-source changes behind for
 later tests. A restore that doesn't verify is reported as a test error.
 

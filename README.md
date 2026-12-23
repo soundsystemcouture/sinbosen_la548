@@ -173,7 +173,12 @@ This API performs one read and no writes, rejects incompatible snapshots, and
 preserves original bytes. The profile's 96 kHz sample rate is confirmed on
 hardware but not read from the device. FIR parameters decode through
 `fir_adapter.FIRParameters`. Each channel's 512-value FIR coefficient block
-is what FIR type 5 applies, and backups keep it byte-exact. See [settings readback](docs/SETTINGS_READBACK.md).
+is what FIR type 5 applies, and backups keep it byte-exact.
+
+`restore.restore_snapshot(client, settings)` puts a unit back to settings read
+from it earlier, byte for byte, including factory blocks that a normal write
+can't reproduce. `client.read_meters()` reads the unit's own level meters. See
+[settings readback](docs/SETTINGS_READBACK.md).
 
 ## Local DSP Studio
 
@@ -222,13 +227,14 @@ src/sinbosen_la548/
   discovery.py    # CH9120 UDP broadcast search (best-effort, see docs/PROTOCOL.md)
   transport.py    # UDP or USB link, HandShake keepalive (UDP only), request/reply matching
   usb.py          # USB HID link for the LA448
-  client.py       # high-level API: connect, read_lock_state, get_user_name, read_group,
+  client.py       # high-level API: connect, read_lock_state, get_user_name, read_group, read_meters,
                   #   set_mute/volume/phase/delay/xover/eq_band (EQ-all methods fail locally),
                   #   set_dynamic_eq_band, set_compressor/limiter/expander, set_mix_route,
                   #   read_mix_matrix/write_mix_matrix, set_input_source, set_fir,
                   #   set_freq_shifter, save_program, load_program, read_fir_coefs, channel_copy
   registry.py     # ParamSpec table - the only source of truth for a control's opcode/header fields
   codecs.py       # payload encode/decode for each control's wire format
+  restore.py      # put a unit back to an earlier settings snapshot, byte for byte
   blobdiff.py     # diff two read_group() dumps to locate a control's byte offset
   rew.py          # Room EQ Wizard filter export -> EQ bands and crossovers
   cli.py          # `sinbosen-la548` command-line entry point

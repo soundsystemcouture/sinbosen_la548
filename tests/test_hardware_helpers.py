@@ -1,28 +1,18 @@
 """Offline checks of hardware_test's measurement and safety helpers, using
 synthetic signals only - no audio device and no LA548."""
 
-from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 np = pytest.importorskip("numpy")
 signal = pytest.importorskip("scipy.signal")
 
-from conftest import FakeTransport  # noqa: E402
-
 from hardware_test import analysis, audio_io  # noqa: E402
-from hardware_test.restore import restore_settings  # noqa: E402
 from hardware_test.rig import Rig  # noqa: E402
-from sinbosen_la548 import codecs  # noqa: E402
-from sinbosen_la548.client import Client  # noqa: E402
-from sinbosen_la548.protocol import Opcode  # noqa: E402
 from sinbosen_la548.response import eq_response  # noqa: E402
-from sinbosen_la548.service import ControlKey, replace_control  # noqa: E402
-from sinbosen_la548.settings import EQBandSettings, LimiterSettings, decode_settings  # noqa: E402
+from sinbosen_la548.settings import EQBandSettings  # noqa: E402
 
 RATE = 48000
-FIXTURE = Path(__file__).parent / "fixtures" / "read_group_sample.bin"
 
 
 def _tone_capture(lead_s: float, tone_s: float, tail_s: float, amplitude: float = 0.2) -> np.ndarray:
@@ -179,50 +169,3 @@ def test_group_delay_refuses_an_empty_band():
     noise = np.random.default_rng(4).uniform(-0.1, 0.1, RATE)
     with pytest.raises(ValueError, match="no frequency bins"):
         analysis.group_delay(noise, noise, RATE, 30000.0, 40000.0)
-
-
-def _client_reading(snapshots: list) -> tuple[Client, FakeTransport]:
-    transport = FakeTransport()
-    client = Client.__new__(Client)
-    client._transport = transport  # type: ignore[assignment]
-    client.read_settings = lambda **kwargs: snapshots.pop(0)  # type: ignore[method-assign]
-    return client, transport
-
-
-def test_restore_rewrites_changed_controls_including_out_of_range_factory_blocks():
-    baseline = decode_settings(FIXTURE.read_bytes())
-    out = next(ch for ch in baseline.outputs if ch.compressor.threshold_db > 20)
-    factory = out.compressor  # disabled factory block, outside the encodable range
-    delay_key = ControlKey(True, out.channel_id, "delay")
-    compressor_key = ControlKey(True, out.channel_id, "compressor")
-    changed = replace_control(baseline, delay_key, 5.0)
-    changed = replace_control(changed, compressor_key, replace(factory, threshold_db=-20.0, ratio=4.0,
-                                                                  enabled=True))
-    client, transport = _client_reading([changed, baseline])
-
-    assert set(restore_settings(client, baseline)) == {delay_key, compressor_key}
-
-    sent = {(call[2]["module_id"], call[1]) for call in transport.calls if call[0] == Opcode.WRITE_MODULE_ID}
-    assert (3, (0).to_bytes(2, "little")) in sent  # delay back to 0 ms
-    assert (40, factory.raw) in sent  # the exact factory bytes, not a re-encoding
-
-
-def test_restore_puts_back_a_limiters_exact_bytes_including_its_unused_ratio_slot():
-    stored = decode_settings(FIXTURE.read_bytes())
-    key = ControlKey(True, 2, "limiter")
-    raw = codecs.limiter_struct.encode((-6.0, 1.0, 100.0, True, 1))
-    raw = raw[:6] + b"\x80\x00" + raw[8:]
-    baseline = replace_control(stored, key, LimiterSettings(*codecs.limiter_struct.decode(raw), raw=raw))
-    changed = replace_control(baseline, key, replace(baseline.outputs[2].limiter, threshold_db=-20.0))
-    client, transport = _client_reading([changed, baseline])
-
-    assert restore_settings(client, baseline) == (key,)
-    assert [call[1] for call in transport.calls if call[0] == Opcode.WRITE_MODULE_ID] == [raw]
-
-
-def test_restore_reports_controls_that_did_not_come_back():
-    baseline = decode_settings(FIXTURE.read_bytes())
-    changed = replace_control(baseline, ControlKey(True, 0, "delay"), 5.0)
-    client, _ = _client_reading([changed, changed])
-    with pytest.raises(RuntimeError, match="Output 1: delay"):
-        restore_settings(client, baseline)

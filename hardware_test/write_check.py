@@ -6,12 +6,11 @@ changed value, reads the whole settings snapshot back, checks that exactly
 that control changed and to the value sent, then undoes it. It plays and
 measures nothing, so it says nothing about what a setting does to the audio.
 
-Writes go through `restore.write_control`, the same path the app's Apply
-uses, and the unit is put back with `restore.restore_settings` whatever
-happens, retrying for `RESTORE_LIMIT_S` if it stops answering. Ctrl-C never
-cuts an exchange short (`Interrupts`). `--restore FILE` puts a saved snapshot
-back later. Limiters, dynamics, FIR and input-side processing are never
-written by the check itself.
+Writes go through the same path the app's Apply uses, and the unit is put
+back with `restore.restore_snapshot` whatever happens, retrying for
+`RESTORE_LIMIT_S` if it stops answering. Ctrl-C never cuts an exchange short
+(`Interrupts`). `--restore FILE` puts a saved snapshot back later. Limiters,
+dynamics, FIR and input-side processing are never written by the check itself.
 """
 
 from __future__ import annotations
@@ -28,12 +27,10 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from sinbosen_la548 import usb
+from sinbosen_la548 import restore, usb
 from sinbosen_la548.client import Client
-from sinbosen_la548.service import ControlKey, changes, controls, normalize_control, replace_control
+from sinbosen_la548.service import ControlKey, DSPService, changes, controls, normalize_control, replace_control
 from sinbosen_la548.settings import CrossoverSettings, DeviceSettings, EQBandSettings, decode_settings
-
-from . import restore
 
 OK = "ok"
 NOT_RUN = "not run"
@@ -202,17 +199,14 @@ def candidates(settings: DeviceSettings, *, output: int = 7, route_input: int = 
     )
 
 
-def _byte_diff(a: bytes, b: bytes) -> str:
-    offsets = [i for i, (x, y) in enumerate(zip(a, b, strict=False)) if x != y]
-    count = len(offsets) + abs(len(a) - len(b))
-    first = offsets[0] if offsets else min(len(a), len(b))
-    return f"{count} byte{'' if count == 1 else 's'} of the snapshot differ, first at offset {first}"
+def write_control(client: Client, key: ControlKey, value: object) -> None:
+    DSPService._write(client, key, normalize_control(key, value))
 
 
 def _attempt(client: Client, baseline: DeviceSettings, raw_before: bytes, step: Step) -> StepResult:
     try:
         expected = normalize_control(step.key, step.value)
-        restore.write_control(client, step.key, step.value)
+        write_control(client, step.key, step.value)
         after = client.read_settings()
         diff = changes(baseline, after)
         if not diff:
@@ -222,19 +216,19 @@ def _attempt(client: Client, baseline: DeviceSettings, raw_before: bytes, step: 
             return StepResult(step, "other controls changed", ", ".join(others))
         if changes(replace_control(baseline, step.key, expected), after):
             return StepResult(step, "wrong value", f"wrote {expected!r}, read back {controls(after)[step.key]!r}")
-        restore.write_control(client, step.key, controls(baseline)[step.key])
+        write_control(client, step.key, controls(baseline)[step.key])
         # Compared as raw bytes, not decoded controls: a write that disturbed
         # bytes no control decodes cannot be put back by any write we have.
         raw = client.read_group()
         if raw != raw_before:
-            return StepResult(step, "error", f"could not be undone: {_byte_diff(raw_before, raw)}")
+            return StepResult(step, "error", f"could not be undone: {restore.byte_difference(raw_before, raw)}")
     except Exception as exc:  # a dropped link or a refused write is a result, not a crash
         return StepResult(step, "error", str(exc) or type(exc).__name__)
     return StepResult(step, OK)
 
 
-def _put_back(live: Callable[[], Client], baseline: DeviceSettings, raw_before: bytes, interrupts: Interrupts,
-              *, seen_as_found: bool) -> Restoration:
+def _put_back(live: Callable[[], Client], raw_before: bytes, interrupts: Interrupts, *,
+              seen_as_found: bool) -> Restoration:
     """Make the unit's snapshot `raw_before` again and confirm it, retrying while it doesn't answer."""
     interrupts.begin_restore()
     deadline = time.monotonic() + RESTORE_LIMIT_S
@@ -246,12 +240,8 @@ def _put_back(live: Callable[[], Client], baseline: DeviceSettings, raw_before: 
             if client.read_group() == raw_before:
                 return Restoration(Final.AS_FOUND)
             seen_as_found = False
-            restore.restore_settings(client, baseline)
-            raw = client.read_group()
-            if raw == raw_before:
-                return Restoration(Final.AS_FOUND)
-            found = Restoration(Final.CHANGED, f"every setting is back, but {_byte_diff(raw_before, raw)}")
-            refusals += 1
+            restore.restore_snapshot(client, raw_before)
+            return Restoration(Final.AS_FOUND)
         except restore.RestoreIncomplete as exc:
             found = Restoration(Final.CHANGED, str(exc))
             refusals += 1
@@ -301,7 +291,7 @@ def run(client: Client, steps: Sequence[Step] | None = None, *, output: int = 7,
             results.append(_attempt(client, baseline, raw_before, step))
     # An ok step ends with the snapshot read back as it was found.
     seen_as_found = all(r.outcome in (OK, NOT_RUN) for r in results)
-    return Report(tuple(results), _put_back(live or (lambda: client), baseline, raw_before, interrupts,
+    return Report(tuple(results), _put_back(live or (lambda: client), raw_before, interrupts,
                                             seen_as_found=seen_as_found))
 
 
@@ -420,7 +410,7 @@ def _main_restore(args: argparse.Namespace, connect: Callable[[str], AbstractCon
             print("| Control | Now | Writing back |\n|---|---|---|")
             for change in changes(session.client.read_settings(), wanted):
                 print(f"| {change.key.label} | `{_shown(change.before)}` | `{_shown(change.after)}` |")
-            restoration = _put_back(session.live, wanted, raw, interrupts, seen_as_found=False)
+            restoration = _put_back(session.live, raw, interrupts, seen_as_found=False)
     except Exception as exc:
         if restoration is None:
             return _failed_to_start("The restore", exc)

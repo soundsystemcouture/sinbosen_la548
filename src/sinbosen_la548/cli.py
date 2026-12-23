@@ -10,11 +10,11 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import discovery
+from . import codecs, discovery, rew, usb
 from .blobdiff import diff_blobs
 from .client import Client
 from .service import ControlKey, FIRRestoreError, controls, restore_fir_coefficients, validated_fir_coefficients
-from .settings import decode_settings
+from .settings import DA0408X, decode_settings
 
 
 def _write_atomic(path: str, data: bytes) -> None:
@@ -67,8 +67,20 @@ def _finish_write(client: Client, args: argparse.Namespace, key: ControlKey) -> 
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
-    devices = discovery.search(timeout=args.timeout, source_ip=args.source_ip)
-    if not devices:
+    try:
+        usb_units = usb.list_devices()
+    except usb.USBSetupError as exc:  # hidapi isn't installed (the optional `usb` extra)
+        usb_units = []
+        print(f"USB was not searched: {exc}", file=sys.stderr)
+    for serial in usb_units:
+        shared = "\t(serial shared by several units; plug in one at a time)" if usb_units.count(serial) > 1 else ""
+        print(f"usb:{serial}\tUSB{shared}")
+    try:
+        devices = discovery.search(timeout=args.timeout, source_ip=args.source_ip)
+    except OSError as exc:
+        print(f"error: the network was not searched: {exc}", file=sys.stderr)
+        return 0 if usb_units else 1
+    if not devices and not usb_units:
         print("No devices found. Discovery is unconfirmed against real hardware - see docs/PROTOCOL.md.")
         return 1
     for dev in devices:
@@ -155,6 +167,76 @@ def _cmd_set_eq_band(args: argparse.Namespace) -> int:
             output=args.output,
         )
         return _finish_write(client, args, ControlKey(args.output, args.channel, "eq", args.band_index))
+
+
+def _describe_band(index: int, mapped: rew.MappedBand) -> str:
+    band = mapped.band
+    kind = "allpass" if band.type == 4 else "peaking"
+    text = (f"{mapped.source.label} -> band {index + 1}: {kind} {band.freq_hz} Hz, "
+            f"{band.gain_db:+.1f} dB, stored Q {band.q:.3f}")
+    return text + (f"  ({'; '.join(mapped.notes)})" if mapped.notes else "")
+
+
+def _cmd_import_rew(args: argparse.Namespace) -> int:
+    kind = "output" if args.output else "input"
+    count = DA0408X.output_count if args.output else DA0408X.input_count
+    band_count = DA0408X.output_eq_bands if args.output else DA0408X.input_eq_bands
+    try:
+        if not 0 <= args.channel < count:
+            raise ValueError(f"{kind} channel must be 0-{count - 1}, got {args.channel}")
+        data = Path(args.file).read_bytes()
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+        mapping = rew.map_filters(
+            rew.parse(text), band_count=band_count,
+            crossover_unavailable="import-rew sets EQ bands only; set the crossover with set-xover")
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}; no packet was sent", file=sys.stderr)
+        return 2
+    if mapping.unsupported and not args.skip_unsupported:
+        for item in mapping.unsupported:
+            print(f"error: {item.source.label}: {item.reason}", file=sys.stderr)
+        print("no packet was sent; pass --skip-unsupported to import the other filters", file=sys.stderr)
+        return 2
+    for index, mapped in enumerate(mapping.bands):
+        print(_describe_band(index, mapped))
+    for item in mapping.unsupported:
+        print(f"skipped {item.source.label}: {item.reason}")
+    unused = f"bands {len(mapping.bands) + 1}-{band_count}" if len(mapping.bands) < band_count else "no other bands"
+    if args.dry_run:
+        print(f"dry run: no packet was sent; {unused} of {kind} {args.channel} would be reset to flat parametric "
+              "bands if in use")
+        return 0
+    with Client(args.ip) as client:
+        plan = rew.plan_bands(client.read_settings(), mapping, output=args.output, channel=args.channel)
+        for key, band in plan.items():
+            client.set_eq_band(args.channel, key.index, freq_hz=band.freq_hz, gain_db=band.gain_db, q=band.q,
+                               type=band.type, slope=band.slope, enabled=band.enabled, output=args.output)
+        disabled = sum(1 for band in plan.values() if not band.enabled)
+        print(f"{len(plan)} EQ band writes sent to {kind} {args.channel} ({disabled} to disable unused bands)")
+        if not args.verify:
+            print("acknowledged by device (not verified; pass --verify to read back)")
+            return 0
+        stored = controls(client.read_settings())
+        wanted = {ControlKey(args.output, args.channel, "eq", i): m.band for i, m in enumerate(mapping.bands)} | plan
+        failed = False
+        for key, band in wanted.items():
+            sent = codecs.eq_struct.encode((band.freq_hz, band.gain_db, band.q, band.slope, band.type, band.enabled))
+            if getattr(stored[key], "raw", None) != sent:
+                print(f"error: readback of {key.label} does not match the import (stored {stored[key]!r})",
+                      file=sys.stderr)
+                failed = True
+        for index in range(len(mapping.bands), band_count):
+            key = ControlKey(args.output, args.channel, "eq", index)
+            if getattr(stored[key], "enabled", False):
+                print(f"error: readback of {key.label} does not match the import (still enabled)", file=sys.stderr)
+                failed = True
+        if failed:
+            return 1
+        print(f"verified: readback of {kind} {args.channel}'s {band_count} EQ bands matches the import")
+        return 0
 
 
 def _cmd_eq_bypass(args: argparse.Namespace) -> int:
@@ -323,6 +405,9 @@ def _cmd_write_fir_coefs(args: argparse.Namespace) -> int:
         except FIRRestoreError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        except NotImplementedError as exc:  # refused locally over USB
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         except Exception as exc:
             stage = "outcome unknown; read the block back before further writes" if written else "nothing written"
             print(f"error: FIR restore failed ({exc}); {stage}", file=sys.stderr)
@@ -359,6 +444,9 @@ def _cmd_diff_group(args: argparse.Namespace) -> int:
     return 1
 
 
+_ADDRESS_HELP = "device IP address, or `usb` / `usb:<serial>` for a unit on USB (LA448)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sinbosen-la548",
@@ -367,46 +455,47 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_search = sub.add_parser(
-        "search", help="Try CH9120 discovery (known to return no reply on the verified bridge/firmware)"
+        "search",
+        help="List units on USB and try CH9120 discovery (known to return no reply on the verified bridge/firmware)",
     )
     p_search.add_argument("--timeout", type=float, default=2.0)
     p_search.add_argument("--source-ip", help="bind discovery to this local IPv4 address")
     p_search.set_defaults(func=_cmd_search)
 
     p_status = sub.add_parser("status", help="Show program slot 1 name and lock state")
-    p_status.add_argument("ip")
+    p_status.add_argument("ip", help=_ADDRESS_HELP)
     p_status.set_defaults(func=_cmd_status)
 
     p_dump = sub.add_parser("dump-group", help="Read the active channel group and save it to a file")
-    p_dump.add_argument("ip")
+    p_dump.add_argument("ip", help=_ADDRESS_HELP)
     p_dump.add_argument("out")
     p_dump.add_argument("--no-validate", action="store_true", dest="no_validate",
                         help="save the reply even if it does not decode as a DA0408X snapshot")
     p_dump.set_defaults(func=_cmd_dump_group)
 
     p_mute = sub.add_parser("set-mute", help="Mute or unmute one channel")
-    p_mute.add_argument("ip")
+    p_mute.add_argument("ip", help=_ADDRESS_HELP)
     p_mute.add_argument("channel", type=int)
     p_mute.add_argument("state", choices=["mute", "unmute"])
     p_mute.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_mute.set_defaults(func=_cmd_set_mute)
 
     p_volume = sub.add_parser("set-volume", help="Set one channel's gain in dB")
-    p_volume.add_argument("ip")
+    p_volume.add_argument("ip", help=_ADDRESS_HELP)
     p_volume.add_argument("channel", type=int)
     p_volume.add_argument("db", type=float)
     p_volume.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_volume.set_defaults(func=_cmd_set_volume)
 
     p_phase = sub.add_parser("set-phase", help="Set one channel's polarity")
-    p_phase.add_argument("ip")
+    p_phase.add_argument("ip", help=_ADDRESS_HELP)
     p_phase.add_argument("channel", type=int)
     p_phase.add_argument("state", choices=["normal", "invert"])
     p_phase.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_phase.set_defaults(func=_cmd_set_phase)
 
     p_delay = sub.add_parser("set-delay", help="Set one channel's delay in milliseconds (0-1200)")
-    p_delay.add_argument("ip")
+    p_delay.add_argument("ip", help=_ADDRESS_HELP)
     p_delay.add_argument("channel", type=int)
     p_delay.add_argument("ms", type=float)
     p_delay.add_argument("--output", action="store_true", help="target an output channel (default: input)")
@@ -416,7 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-xover",
         help="Set a crossover block (output channels only - all fields required, sent as one struct write)",
     )
-    p_xover.add_argument("ip")
+    p_xover.add_argument("ip", help=_ADDRESS_HELP)
     p_xover.add_argument("channel", type=int, help="output channel, 0-based - crossover is output-only")
     p_xover.add_argument("band", choices=["hp", "lp"])
     p_xover.add_argument("--freq", type=int, required=True, metavar="HZ", help="10-20000 Hz")
@@ -432,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eq = sub.add_parser(
         "set-eq-band", help="Set an EQ band (all fields required except --gain for AllPass - one struct write)"
     )
-    p_eq.add_argument("ip")
+    p_eq.add_argument("ip", help=_ADDRESS_HELP)
     p_eq.add_argument("channel", type=int)
     p_eq.add_argument("band_index", type=int, help="0-based; module_id = 4 + band_index")
     p_eq.add_argument("--freq", type=int, required=True, metavar="HZ", help="10-20000 Hz")
@@ -454,18 +543,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_eq.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_eq.set_defaults(func=_cmd_set_eq_band)
 
+    p_rew = sub.add_parser(
+        "import-rew",
+        help="Replace a channel's EQ with the filters in a REW 'Export filter settings as text' file",
+    )
+    p_rew.add_argument("ip", help=_ADDRESS_HELP)
+    p_rew.add_argument("channel", type=int)
+    p_rew.add_argument("file", help="REW filter settings text export (Generic equaliser)")
+    p_rew.add_argument("--output", action="store_true", help="target an output channel (default: input)")
+    p_rew.add_argument("--dry-run", action="store_true", help="print the band mapping and send nothing")
+    p_rew.add_argument(
+        "--skip-unsupported",
+        action="store_true",
+        help="import the other filters when some cannot be reproduced (default: refuse the whole file)",
+    )
+    p_rew.add_argument("--verify", action="store_true", help="read settings back and confirm every EQ band")
+    p_rew.set_defaults(func=_cmd_import_rew)
+
     p_eq_bypass = sub.add_parser(
         "eq-bypass",
         help="Toggle every EQ band on one channel at once (confirmed non-functional on this hardware)",
     )
-    p_eq_bypass.add_argument("ip")
+    p_eq_bypass.add_argument("ip", help=_ADDRESS_HELP)
     p_eq_bypass.add_argument("channel", type=int)
     p_eq_bypass.add_argument("state", choices=["on", "off"])
     p_eq_bypass.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_eq_bypass.set_defaults(func=_cmd_eq_bypass)
 
     p_eq_reset = sub.add_parser("eq-reset", help="Reset every EQ band on one channel at once")
-    p_eq_reset.add_argument("ip")
+    p_eq_reset.add_argument("ip", help=_ADDRESS_HELP)
     p_eq_reset.add_argument("channel", type=int)
     p_eq_reset.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_eq_reset.set_defaults(func=_cmd_eq_reset)
@@ -474,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-dynamic-eq-band",
         help="Set an input-only Dynamic EQ band (all fields required - one struct write)",
     )
-    p_dyneq.add_argument("ip")
+    p_dyneq.add_argument("ip", help=_ADDRESS_HELP)
     p_dyneq.add_argument("channel", type=int)
     p_dyneq.add_argument("band_index", type=int, help="0-based; module_id = 35 + band_index")
     p_dyneq.add_argument("--freq", type=int, required=True, metavar="HZ", help="10-20000 Hz")
@@ -505,7 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp = sub.add_parser(
         "set-compressor", help="Set the Compressor block (all fields required - one struct write)"
     )
-    p_comp.add_argument("ip")
+    p_comp.add_argument("ip", help=_ADDRESS_HELP)
     p_comp.add_argument("channel", type=int)
     p_comp.add_argument(
         "--start-time", type=float, required=True, metavar="MS", dest="start_time", help="minimum 0.3 ms"
@@ -525,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-limiter",
         help="Set the Limiter block, output-only (all fields required - one struct write)",
     )
-    p_lim.add_argument("ip")
+    p_lim.add_argument("ip", help=_ADDRESS_HELP)
     p_lim.add_argument("channel", type=int)
     p_lim.add_argument(
         "--start-time", type=float, required=True, metavar="MS", dest="start_time", help="minimum 0.3 ms"
@@ -547,7 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-expander",
         help="Set the Expander block, input-only (all fields required - one struct write)",
     )
-    p_exp.add_argument("ip")
+    p_exp.add_argument("ip", help=_ADDRESS_HELP)
     p_exp.add_argument("channel", type=int)
     p_exp.add_argument(
         "--start-time", type=float, required=True, metavar="MS", dest="start_time", help="minimum 0.3 ms"
@@ -566,7 +672,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-mix-route",
         help="Toggle one input/output crosspoint of the mix matrix ('on' = connected, confirmed live)",
     )
-    p_mix.add_argument("ip")
+    p_mix.add_argument("ip", help=_ADDRESS_HELP)
     p_mix.add_argument("in_index", type=int, help="0-based")
     p_mix.add_argument("out_index", type=int, help="0-based")
     p_mix.add_argument("state", choices=["on", "off"])
@@ -575,7 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_insrc = sub.add_parser(
         "set-input-source", help="Set the Input Source block, input-only (all fields required, whole struct sent)"
     )
-    p_insrc.add_argument("ip")
+    p_insrc.add_argument("ip", help=_ADDRESS_HELP)
     p_insrc.add_argument("channel", type=int)
     p_insrc.add_argument("state", choices=["on", "off"])
     p_insrc.add_argument(
@@ -587,7 +693,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_insrc.set_defaults(func=_cmd_set_input_source)
 
     p_fir = sub.add_parser("set-fir", help="Set the FIR block (all fields required, whole struct sent)")
-    p_fir.add_argument("ip")
+    p_fir.add_argument("ip", help=_ADDRESS_HELP)
     p_fir.add_argument("channel", type=int)
     p_fir.add_argument("state", choices=["on", "off"])
     p_fir.add_argument(
@@ -626,7 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
         "set-freq-shifter",
         help="Set the Frequency Shifter block, input-only (all fields required, whole struct sent)",
     )
-    p_fs.add_argument("ip")
+    p_fs.add_argument("ip", help=_ADDRESS_HELP)
     p_fs.add_argument("channel", type=int)
     p_fs.add_argument("level", type=int, help="index 0-5: approximately 1/2.5/3.5/5/7/9 Hz")
     p_fs.add_argument("direction", type=int, help="0=down, 1=up (both confirmed on hardware)")
@@ -634,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.set_defaults(func=_cmd_set_freq_shifter)
 
     p_save = sub.add_parser("save-program", help="Save the device's current live state to a program slot")
-    p_save.add_argument("ip")
+    p_save.add_argument("ip", help=_ADDRESS_HELP)
     p_save.add_argument("slot", type=int, help="0-based")
     p_save.set_defaults(func=_cmd_save_program)
 
@@ -642,14 +748,14 @@ def build_parser() -> argparse.ArgumentParser:
         "load-program",
         help="Load a program slot, OVERWRITING ALL of the device's current live settings",
     )
-    p_load.add_argument("ip")
+    p_load.add_argument("ip", help=_ADDRESS_HELP)
     p_load.add_argument("slot", type=int, help="0-based")
     p_load.set_defaults(func=_cmd_load_program)
 
     p_readfir = sub.add_parser(
         "read-fir-coefs", help="Back up one DA0408X channel's exact 2048-byte FIR coefficient block"
     )
-    p_readfir.add_argument("ip")
+    p_readfir.add_argument("ip", help=_ADDRESS_HELP)
     p_readfir.add_argument("channel", type=int)
     p_readfir.add_argument("out")
     p_readfir.add_argument("--output", action="store_true", help="target an output channel (default: input)")
@@ -659,14 +765,14 @@ def build_parser() -> argparse.ArgumentParser:
         "write-fir-coefs",
         help="Write and verify one channel's exact 2048-byte DA0408X FIR coefficient block (FIR type 5 applies it)",
     )
-    p_writefir.add_argument("ip")
+    p_writefir.add_argument("ip", help=_ADDRESS_HELP)
     p_writefir.add_argument("channel", type=int)
     p_writefir.add_argument("input")
     p_writefir.add_argument("--output", action="store_true", help="target an output channel (default: input)")
     p_writefir.set_defaults(func=_cmd_write_fir_coefs)
 
     p_chcopy = sub.add_parser("channel-copy", help="Copy one DA0408X channel's full settings onto another")
-    p_chcopy.add_argument("ip")
+    p_chcopy.add_argument("ip", help=_ADDRESS_HELP)
     p_chcopy.add_argument("source", type=int, help="0-based")
     p_chcopy.add_argument("target", type=int, help="0-based")
     p_chcopy.add_argument(
@@ -694,4 +800,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    sys.exit(args.func(args))
+    try:
+        sys.exit(args.func(args))
+    except usb.USBSetupError as exc:
+        sys.exit(f"error: {exc}")
+    except (ConnectionError, TimeoutError) as exc:
+        sys.exit(f"error: {exc}. If this command changes a setting, it may or may not have taken effect")
+    except OSError as exc:
+        sys.exit(f"error: {exc}")

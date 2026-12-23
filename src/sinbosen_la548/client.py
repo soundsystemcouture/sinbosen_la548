@@ -133,6 +133,8 @@ class Client:
     last_write: tuple[ParamSpec[Any], int, bytes] | None = None
 
     def __init__(self, ip: str, port: int = DEFAULT_PORT):
+        # `ip` may also be `usb` or `usb:<serial>` for a unit on USB HID
+        # (LA448); `port` is then unused. See usb.py.
         self._transport = Transport(ip, port)
 
     def connect(self, *, timeout: float = 2.0) -> None:
@@ -160,6 +162,12 @@ class Client:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    @property
+    def can_write_fir_coefs(self) -> bool:
+        """False over USB: `write_fir_coefs` needs more than one 64-byte report, and how a request is split
+        across reports is unknown (docs/PROTOCOL.md, "USB HID transport (LA448)")."""
+        return not self._transport.is_usb
 
     @property
     def link_up(self) -> bool:

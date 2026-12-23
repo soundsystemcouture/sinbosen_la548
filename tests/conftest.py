@@ -27,6 +27,8 @@ def pytest_collection_modifyitems(config, items):
 class FakeTransport:
     """Stands in for Transport in Client tests - no real socket."""
 
+    is_usb = False
+
     def __init__(self) -> None:
         self.calls: list[tuple[object, bytes, dict[str, object]]] = []
         self.responses: dict[object, bytes] = {}

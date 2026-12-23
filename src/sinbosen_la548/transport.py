@@ -1,8 +1,10 @@
-"""UDP transport for the LA548 application-level command protocol.
+"""Transport for the LA548 application-level command protocol.
 
-Owns one UDP socket to a single unit, runs a background HandShake keepalive
-(180ms send interval / ~6s link timeout), and lets callers do simple
-request/reply exchanges on top.
+Owns one link to a single unit - a UDP socket, or a USB HID link (usb.py)
+when the address is `usb` / `usb:<serial>` - runs a background HandShake
+keepalive (180ms send interval / ~6s link timeout) over UDP, and lets callers
+do simple request/reply exchanges on top. Over USB there is no keepalive and
+no HandShake at all (see _USB_HANDSHAKE_REFUSAL).
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 
-from . import protocol
+from . import protocol, usb
 from .protocol import Frame, Opcode
 
 DEFAULT_PORT = 8087
@@ -29,6 +31,20 @@ QUARANTINE_S = 3.0  # seconds a timed-out request's reply signature stays
 # quarantined (see Transport.request). The only measured late reply, the
 # controlled 0xD9 trial (docs/PROTOCOL.md), arrived 1.548 s after its request,
 # about 1 s after that request's 0.5 s timeout; 3 s leaves ~2x margin.
+
+# Any HandShake (0xA1) over USB locks the unit's front-panel master-volume knob
+# until the cable is replugged (docs/PROTOCOL.md "Keepalive and
+# meter levels"), so a USB link never sends one.
+_USB_HANDSHAKE_REFUSAL = (
+    "refusing to send HAND_SHAKE over USB: HandShake over USB disables the unit's front-panel volume knob "
+    "until the USB cable is replugged; no packet was sent"
+)
+
+USB_QUIET_S = 0.25  # seconds without a USB report before a quarantine can end.
+# A settings reply is 39 reports about 25 ms apart (docs/PROTOCOL.md), so one
+# that started inside the quarantine can still be arriving when it expires.
+_USB_LOST = "lost the USB link to the unit; check the cable and connect again"
+_STOPPED = "transport is stopped; create a new Transport to reconnect"
 
 
 # Header fields a reply must echo back to count as the match for a request
@@ -84,18 +100,26 @@ def _require_sendable(opcode: Opcode | int) -> Opcode:
 
 
 class Transport:
-    """UDP connection to one LA548 unit."""
+    """Connection to one unit, over UDP or USB HID."""
 
     def __init__(self, ip: str, port: int = DEFAULT_PORT, *, device_number: int = 0, version: int = 10):
-        # Resolve once, IPv4 to match AF_INET: the same address is both the
-        # sendto() target and the source filter in _recv_loop, so a hostname
-        # (or "localhost") must not be compared as text against reply IPs.
-        self._addr = (socket.gethostbyname(ip), port)
+        self._sock: socket.socket | usb.HidLink
+        self._usb = usb.parse_address(ip)[0]
+        if self._usb:
+            # `port` has no meaning over USB. The link reports its own
+            # address from recvfrom(), which is what _recv_loop filters on.
+            self._sock = usb.open_link(ip)
+            self._addr = (self._sock.address, 0)
+        else:
+            # Resolve once, IPv4 to match AF_INET: the same address is both the
+            # sendto() target and the source filter in _recv_loop, so a hostname
+            # (or "localhost") must not be compared as text against reply IPs.
+            self._addr = (socket.gethostbyname(ip), port)
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.device_number = device_number
         self.version = version
         self.quarantine_s = QUARANTINE_S
         self.rejected_frames: Counter[str] = Counter()
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.settimeout(0.2)
         self._recv_thread: threading.Thread | None = None
         self._handshake_thread: threading.Thread | None = None
@@ -108,6 +132,8 @@ class Transport:
         self._handshake_reply_wanted = False
         self._last_send = 0.0
         self._last_reply = time.monotonic()
+        self._last_data = 0.0
+        self._usb_lost = False
         self._link_up = False
         self._on_link_change: Callable[[bool], None] | None = None
         self._inbox: queue.Queue[Frame] = queue.Queue()
@@ -152,8 +178,13 @@ class Transport:
         self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._recv_thread.start()
 
+    @property
+    def is_usb(self) -> bool:
+        return self._usb
+
     def start_keepalive(self) -> None:
-        if self._keepalive_started.is_set():
+        """Start the HandShake keepalive. A no-op over USB, which gets no keepalive."""
+        if self._usb or self._keepalive_started.is_set():
             return
         self._keepalive_started.set()
         self._handshake_thread = threading.Thread(target=self._handshake_loop, daemon=True)
@@ -171,7 +202,10 @@ class Transport:
             self._recv_thread.join(timeout=1.0)
         if self._handshake_thread and self._handshake_thread is not current:
             self._handshake_thread.join(timeout=1.0)
-        self._sock.close()
+        # Not while another thread is sending: closing a HID device during a
+        # write can crash inside hidapi.
+        with self._send_lock:
+            self._sock.close()
         self._set_link_up(False)
 
     def __enter__(self) -> Transport:
@@ -182,6 +216,7 @@ class Transport:
         self.stop()
 
     def send(self, opcode: Opcode | int, payload: bytes = b"", **kwargs: int) -> None:
+        self._refuse_usb_handshake(opcode)
         frame_bytes = protocol.encode_frame(
             _require_sendable(opcode),
             payload,
@@ -193,15 +228,30 @@ class Transport:
 
     def send_frame(self, frame: Frame) -> None:
         _require_sendable(frame.opcode)
+        self._refuse_usb_handshake(frame.opcode)
         self._send_paced(frame.encode())
 
+    def _refuse_usb_handshake(self, opcode: Opcode | int) -> None:
+        if self._usb and int(opcode) == int(Opcode.HAND_SHAKE):
+            raise ValueError(_USB_HANDSHAKE_REFUSAL)
+
     def _send_paced(self, frame_bytes: bytes) -> None:
-        with self._send_lock:
-            wait = self._last_send + MIN_SEND_GAP - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self._sock.sendto(frame_bytes, self._addr)
-            self._last_send = time.monotonic()
+        try:
+            with self._send_lock:
+                if self._stop.is_set():
+                    raise ConnectionError(_STOPPED)
+                wait = self._last_send + MIN_SEND_GAP - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                self._sock.sendto(frame_bytes, self._addr)
+                self._last_send = time.monotonic()
+        except OSError:
+            if self._usb:
+                # An unplugged unit is noticed on the next request at the
+                # latest. Outside the lock: the callback may send or stop().
+                self._usb_lost = True
+                self._set_link_up(False)
+            raise
 
     def recv(self, timeout: float = 2.0) -> Frame:
         """Block for the next received frame (any opcode)."""
@@ -239,7 +289,10 @@ class Transport:
           drains the inbox, so the straggler is discarded rather than taken
           as the new request's reply. Requests that can't match it proceed
           at once. The recv loop's partial-frame buffer is also reset, so a
-          reply cut short mid-frame can't swallow the next one.
+          reply cut short mid-frame can't swallow the next one. A request
+          interrupted by Ctrl-C is quarantined the same way. Over USB, where
+          the unit sends nothing unasked, the wait also lasts until no
+          report has arrived for `USB_QUIET_S`.
         - The pre-send drain discards anything already queued.
 
         Neither excludes a *duplicate* reply (seen live: two 0xB6 frames for
@@ -251,7 +304,9 @@ class Transport:
         signature = _signature(opcode, kwargs)
         with self._request_lock:
             if self._stop.is_set():
-                raise ConnectionError("transport is stopped; create a new Transport to reconnect")
+                raise ConnectionError(_STOPPED)
+            if self._usb_lost:
+                raise ConnectionError(_USB_LOST)
             self._wait_out_quarantine(signature)
             self._drain_inbox()
             awaiting_handshake = int(opcode) == int(Opcode.HAND_SHAKE)
@@ -267,9 +322,13 @@ class Transport:
                         break
                     if int(frame.opcode) == int(opcode) and _matches_request(frame, kwargs):
                         return frame
+                if self._usb_lost:
+                    raise ConnectionError(_USB_LOST)
+                raise TimeoutError(f"no reply to opcode {opcode!r}")
+            except (TimeoutError, KeyboardInterrupt):
                 self._quarantine[signature] = time.monotonic() + self.quarantine_s
                 self._reset_recv_buffer.set()
-                raise TimeoutError(f"no reply to opcode {opcode!r}")
+                raise
             finally:
                 if awaiting_handshake:
                     self._handshake_reply_wanted = False
@@ -282,9 +341,12 @@ class Transport:
         until = max((u for sig, u in self._quarantine.items() if _may_collide(sig, signature)), default=None)
         if until is None:
             return
-        if self._stop.wait(until - now):
-            raise ConnectionError("transport stopped while waiting out a timed-out request's quarantine")
-        now = time.monotonic()
+        give_up = until + LINK_TIMEOUT
+        while (now := time.monotonic()) < (end := max(until, self._last_data + USB_QUIET_S if self._usb else 0.0)):
+            if now >= give_up:
+                raise TimeoutError("the unit is still sending after a timed-out request; connect again")
+            if self._stop.wait(end - now):
+                raise ConnectionError("transport stopped while waiting out a timed-out request's quarantine")
         self._quarantine = {sig: u for sig, u in self._quarantine.items() if u > now}
 
     def _drain_inbox(self) -> None:
@@ -303,8 +365,10 @@ class Transport:
             except TimeoutError:
                 continue
             except OSError:
+                self._usb_lost = self._usb
                 self._set_link_up(False)
                 break
+            self._last_data = time.monotonic()
             if self._reset_recv_buffer.is_set():
                 # Checked after recvfrom: request() sets this before sending
                 # anything new, so whatever arrives from here on is fresh.
@@ -339,7 +403,9 @@ class Transport:
             self._stop.wait(HANDSHAKE_INTERVAL)
 
     def _check_link_timeout(self) -> None:
-        if self._link_up and (time.monotonic() - self._last_reply) > LINK_TIMEOUT:
+        # A USB link has no keepalive, so silence says nothing; only a failed read or write (_recv_loop,
+        # _send_paced) or stop() takes it down.
+        if not self._usb and self._link_up and (time.monotonic() - self._last_reply) > LINK_TIMEOUT:
             self._set_link_up(False)
 
     def _set_link_up(self, up: bool) -> None:

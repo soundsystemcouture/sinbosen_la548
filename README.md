@@ -2,7 +2,8 @@
 
 An independent Linux client, command-line tool and local web UI for the
 Sinbosen LA548 network audio DSP, so the unit can be controlled without the
-manufacturer's Windows-only app.
+manufacturer's Windows-only app. It also supports the Sinbosen LA448 over
+USB, which has been tried on only one unit (see "LA448 over USB").
 
 See [the protocol reference](docs/PROTOCOL.md) for the wire format and
 control catalog, including what's confirmed live vs. still unverified.
@@ -62,6 +63,8 @@ uv run sinbosen-la548 set-delay <ip> 0 12.5            # 12.5 ms
 uv run sinbosen-la548 set-delay <ip> 0 12.5 --verify   # ...then read settings back and confirm the stored value
 uv run sinbosen-la548 set-xover <ip> 0 hp --freq 80 --type 1 --slope 24 --enable   # output channel only
 uv run sinbosen-la548 set-eq-band <ip> 0 0 --freq 45 --q 1.0 --type 4 --slope 0 --enable   # AllPass at 45 Hz, gain auto-zeroed
+uv run sinbosen-la548 import-rew <ip> 0 filters.txt --output --dry-run   # show how a REW filter export maps onto output 0's EQ bands; sends nothing
+uv run sinbosen-la548 import-rew <ip> 0 filters.txt --output --verify    # replace output 0's EQ with it, then read back
 uv run sinbosen-la548 eq-bypass <ip> 0 on               # exits locally as unsupported; sends no packet
 uv run sinbosen-la548 eq-reset <ip> 0                   # exits locally as unsupported; reset bands individually
 uv run sinbosen-la548 set-dynamic-eq-band <ip> 0 0 --freq 100 --gain 6 --q 2 --type 0 --slope 0 --startup-mode 0 --start-time 1 --release-time 100 --ratio 4 --threshold -20 --enable  # input-only
@@ -80,6 +83,44 @@ uv run sinbosen-la548 channel-copy <ip> 0 1 4           # copy input channel 0's
 uv run sinbosen-la548 diff-group before.bin after.bin  # locate a control's byte offset in a read_group dump
 ```
 
+### LA448 over USB
+
+The LA448 speaks the same command protocol over its USB port. Give `usb`
+wherever a command takes `<ip>`, or `usb:<serial>` when more than one unit is
+plugged in (`search` lists the serials). `Client("usb")` and the web UI's
+address box accept the same. Two units that report the same serial are
+refused, because there is no telling which one would be changed: plug in one
+at a time.
+
+```sh
+uv sync --extra ui --extra usb                         # adds hidapi; `uv sync` removes extras it isn't given
+uv run --extra usb sinbosen-la548 search
+uv run --extra usb sinbosen-la548 dump-group usb backup.bin
+uv run --extra usb sinbosen-la548 set-volume usb 0 -6.0 --verify
+```
+
+On Linux only root can open the unit until you add a udev rule:
+
+```sh
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5750", TAG+="uaccess"' |
+  sudo tee /etc/udev/rules.d/70-sinbosen-la448.rules
+sudo udevadm control --reload-rules    # then replug the unit
+```
+
+This was developed and checked on one LA448 by the author of
+[nphase's fork](https://github.com/nphase/sinbosen_dsp), on macOS. It has not
+been run on an LA448 from Linux, and nobody has measured the LA448's audio, so
+use `--verify`. Two differences from the network connection:
+
+- The client sends no keepalive, because that locks the unit's front volume
+  knob until the USB cable is replugged.
+- FIR coefficient restore is refused, because its request does not fit in one
+  USB report and how to split it is unknown.
+
+See docs/PROTOCOL.md, "USB HID transport (LA448)".
+
+### Guarantees
+
 What the CLI guarantees:
 
 - **`set-*` commands** print `acknowledged` when the device acks the frame.
@@ -96,6 +137,13 @@ What the CLI guarantees:
 - **`write-fir-coefs`** refuses a locked device and backs up the current
   block first. If the readback doesn't match, it restores the backed-up
   block.
+- **`import-rew`** reads Room EQ Wizard's "Export filter settings as text"
+  file for the Generic equaliser and replaces the channel's EQ with it,
+  resetting bands the file does not use. PK and Modal filters become peaking
+  bands and AP becomes the second-order allpass. Shelves, notches, low/high-pass
+  (set those with `set-xover`) and anything out of the device's range are
+  refused with a reason before any packet is sent; `--skip-unsupported` imports
+  the rest. See docs/PROTOCOL.md, "Importing REW filters".
 - **`diff-group`** exits like diff(1): 0 identical, 1 different (including a
   length mismatch), 2 when a file can't be read.
 
@@ -172,7 +220,8 @@ DSP's inputs and records its outputs. See
 src/sinbosen_la548/
   protocol.py     # frame envelope pack/unpack, checksum, Opcode enum
   discovery.py    # CH9120 UDP broadcast search (best-effort, see docs/PROTOCOL.md)
-  transport.py    # UDP socket wrapper, HandShake keepalive, request/reply matching
+  transport.py    # UDP or USB link, HandShake keepalive (UDP only), request/reply matching
+  usb.py          # USB HID link for the LA448
   client.py       # high-level API: connect, read_lock_state, get_user_name, read_group,
                   #   set_mute/volume/phase/delay/xover/eq_band (EQ-all methods fail locally),
                   #   set_dynamic_eq_band, set_compressor/limiter/expander, set_mix_route,
@@ -181,6 +230,7 @@ src/sinbosen_la548/
   registry.py     # ParamSpec table - the only source of truth for a control's opcode/header fields
   codecs.py       # payload encode/decode for each control's wire format
   blobdiff.py     # diff two read_group() dumps to locate a control's byte offset
+  rew.py          # Room EQ Wizard filter export -> EQ bands and crossovers
   cli.py          # `sinbosen-la548` command-line entry point
 docs/
   PROTOCOL.md           # protocol reference
@@ -190,6 +240,12 @@ docs/
 hardware_test/
   Hardware-in-the-loop test suite (audio loopback through a real unit) - see its own README
 ```
+
+## Credits
+
+The LA448 USB support, the REW filter import, the write check and the
+factory-limiter fix come from
+[nphase's fork](https://github.com/nphase/sinbosen_dsp).
 
 ## License
 

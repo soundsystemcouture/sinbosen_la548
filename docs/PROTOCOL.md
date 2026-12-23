@@ -21,8 +21,9 @@ write took effect (see "Transport safety model").
 
 ## Overview
 
-Everything uses **UDP port 8087**. Two unrelated sub-protocols share that
-port:
+On the network everything uses **UDP port 8087**. (The LA448's USB port
+carries the application command protocol too; see "USB HID transport
+(LA448)".) Two unrelated sub-protocols share that port:
 
 1. The **CH9120 discovery/config protocol**, spoken by the WCH CH9120
    serial-to-Ethernet bridge chip in the unit's network interface
@@ -112,7 +113,10 @@ After a timeout the transport does the following:
   straggler outlasted its timeout). A later request whose reply could match
   that signature first waits the quarantine out, then drains the inbox, so
   a late reply can't be taken for its own. Requests that can't match
-  proceed immediately.
+  proceed immediately. A request interrupted by Ctrl-C is quarantined too.
+  Over USB the wait also lasts until no report has arrived for 0.25 s
+  (`USB_QUIET_S`), because a settings reply takes about a second to arrive
+  and could otherwise straddle the end of the quarantine.
 - **Buffer reset.** The receive buffer's partial frame is discarded.
 
 Switching to a fresh local port does not help: late replies follow the
@@ -122,7 +126,8 @@ Two cases are still not excluded at this layer:
 
 - a duplicate reply (observed: two 0xB6 frames for one request) that
   arrives after the pre-send drain;
-- a straggler slower than the quarantine.
+- a straggler that starts after the quarantine has ended. The 3 s comes from
+  the LA548; no late reply has been measured on an LA448.
 
 So an ack means only that a frame was received. Readback is the proof that
 a write applied: `DSPService.apply` re-reads and compares, and the CLI's
@@ -163,7 +168,8 @@ same reason.
 The client sends `HandShake` (0xA1) every **180 ms** (`HANDSHAKE_INTERVAL`)
 and treats the link as down after **6 s** without a reply
 (`LINK_TIMEOUT`). See `Transport.start_keepalive()` and
-`Transport.link_up`.
+`Transport.link_up`. A USB link sends no `HandShake` at all (see "USB HID
+transport (LA448)").
 
 The request is empty. The reply carries a ~60-byte payload that decodes as
 a run of little-endian float32 values; the repeated value seen at rest
@@ -186,6 +192,49 @@ right after connecting, and are separate client methods:
 No dedicated session or "hello" opcode is known. Any of these reads
 establishes the link, and once the device has replied it also answers the
 keepalive.
+
+### USB HID transport (LA448)
+
+The LA448 carries the same application command protocol over its USB port
+(`usb.py`). Everything in this section was **reported from one LA448** by the
+author of [nphase's fork](https://github.com/nphase/sinbosen_dsp), using macOS.
+It has not been checked on a second LA448, or from Linux.
+
+- The unit is a single vendor HID interface: VID `0x0483`, PID `0x5750`, usage
+  page `0x8C`, 64-byte input and output reports, no report ID. `0483:5750` is
+  STMicro's stock custom-HID ID, so the client also matches the product string
+  (`usb.PRODUCT_NAME`; the unit pads it with spaces).
+- A request is sent zero-padded in one 64-byte report. A longer reply continues
+  across consecutive reports with no per-report header, zero-padded after the
+  `0xAA` tail: the 2479-byte `READ_GROUP` reply is 39 reports in about 0.96 s.
+- The unit sends nothing unsolicited. Its replies carry version byte `0x0F`,
+  which the client does not match on.
+- `READ_LOCK_STATE`, `HAND_SHAKE`, `GET_USER_NAME` (750 bytes) and `READ_GROUP`
+  (2464 bytes) answer, and the snapshot decodes with the DA0408X profile.
+- **No keepalive.** Any `HandShake` (0xA1) disables the front-panel master
+  volume knob until the cable is replugged; closing the device does not release
+  it. Reads and writes work without one, so `start_keepalive()` does nothing on
+  a USB link and `Transport` refuses to send a 0xA1 frame there. The link is up
+  from the first valid reply until a read or write fails; silence does not take
+  it down. Whether the LA548's knob is affected over UDP is not known.
+- Value-changing writes read back exactly, and undo to a byte-identical
+  snapshot, for output 8's mute, gain, polarity, delay, high-pass, low-pass and
+  EQ band 15, and for the route from input D to output 8
+  (`hardware_test/write_check.py`).
+
+Not established over USB:
+
+- What any setting does to the audio. The filter shapes, delay and latency in
+  this document were measured on the LA548 only.
+- Writes to any other control, and `READ_FIR_COEFS`.
+- How a request longer than one report is split. Only `WRITE_FIR_COEFS` (2063
+  bytes) is that long. FIR restore is refused before anything is sent, and
+  `HidLink.sendto` refuses any such frame.
+
+**Linux.** `usb.py` uses hidapi's `hidraw` backend, because the default
+`libusb` one cannot read a device's product string without permission to open
+it, which would make a unit without a udev rule look unplugged. The README
+gives the rule.
 
 ## Opcodes
 
@@ -746,6 +795,47 @@ type, slope, enabled, output=False)` (every field required except
 --freq HZ [--gain DB] --q Q --type N --slope N {--enable|--disable}
 [--output]`.
 
+#### Importing REW filters (`rew.py`, `import-rew`)
+
+`rew.py` reads the file Room EQ Wizard writes with File > Export > "Export
+filter settings as text" and maps it onto a channel's EQ bands and, on an
+output, its crossover. It adds no wire format. The mapping rests on the
+response models above and has not been measured on hardware as an import.
+
+Only exports made with REW's **Generic** equaliser are accepted, because
+other equalisers use other Q conventions. A file with a different
+`Equaliser:` line is refused; a file with no header is taken to be Generic.
+Numbers may use a decimal point or a decimal comma.
+
+| REW type | Device | Notes |
+|---|---|---|
+| `PK`, `PEQ`, `Modal` | EQ band, type 0 peaking | REW's bandwidth `fc/Q` is between the half-gain points, as in RBJ. The device applies RBJ after `Q_effective = Q_wire / 10**(abs(gain_db)/40)`, so the stored Q is `Q_rew * 10**(abs(gain_db)/40)` |
+| `AP` | EQ band, type 4 second-order allpass | Q stored as given, gain 0 |
+| `HP`, `LP` | crossover, Butterworth 12 dB/oct | Q 0.7071; any other Q on the line is refused |
+| `HP1`, `LP1` | crossover, Butterworth 6 dB/oct | |
+| `HPQ`, `LPQ` | crossover, 12 dB/oct | Q within 0.005 of 0.7071 is Butterworth, within 0.005 of 0.5 is Linkwitz-Riley; any other Q is refused |
+| `LS`, `HS` and variants | refused | the device's shelves have fixed shapes and ignore Q |
+| `NO` | refused | REW's notch is full depth; type 5 is a finite cut with its own bandwidth rule |
+| any other kind | refused | no equivalent |
+| `None` slots and `OFF` filters | skipped | |
+
+A filter is also refused when its line carries text the parser does not
+know (such as `LR 24dB`), so a different filter is never fitted in its
+place; when it has no Q; when its frequency rounds outside 10-20000 Hz; when
+its gain is outside +-20 dB; or when its stored Q falls outside the encodable
+0.404-28.85. A -12 dB filter doubles the stored Q, so a narrow deep cut can
+exceed that limit when REW's own Q does not.
+
+Filters take bands 1, 2, ... in file order. Every other band in use (enabled,
+non-zero gain, or not parametric) is reset to a disabled 0 dB parametric band
+that keeps its frequency and Q. More filters than the channel has bands is an
+error.
+
+The `import-rew` command sets EQ bands only and refuses HP and LP.
+`rew.staged_controls(settings, text, output=..., channel=...)` returns draft
+edits for `DSPService.stage_many`, including the crossovers the file has; a
+crossover the file lacks is left alone.
+
 #### EQ all-bypass and all-reset (0xAF, 0xB0)
 
 Both use `module_id=4`, `channel_type` IN or OUT, `channel_id` = the
@@ -874,6 +964,12 @@ Expander (module_id 42, inputs only):
 All three: attack 0.3-200 ms, release 50-5000 ms. Unused fields are sent
 as 0 (the limiter has no ratio control; the compressor and expander have
 no detection type).
+
+A factory limiter stores `0x0080` in its unused ratio slot (bytes 6-7), so
+the first limiter write replaces those bytes with 0. **Observed**: a factory
+limiter written this way read back as sent and reduced an 80 Hz tone by
+14.5 dB. The compressor's and expander's unused detection byte reads 0, and
+the service refuses to overwrite any other value there.
 
 Topology matches the settings layout: the output block has a compressor
 and a limiter, the input block has an expander and neither of the others.

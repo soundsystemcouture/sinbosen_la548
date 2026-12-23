@@ -14,11 +14,12 @@ from conftest import FakeTransport  # noqa: E402
 from hardware_test import analysis, audio_io  # noqa: E402
 from hardware_test.restore import restore_settings  # noqa: E402
 from hardware_test.rig import Rig  # noqa: E402
+from sinbosen_la548 import codecs  # noqa: E402
 from sinbosen_la548.client import Client  # noqa: E402
 from sinbosen_la548.protocol import Opcode  # noqa: E402
 from sinbosen_la548.response import eq_response  # noqa: E402
 from sinbosen_la548.service import ControlKey, replace_control  # noqa: E402
-from sinbosen_la548.settings import EQBandSettings, decode_settings  # noqa: E402
+from sinbosen_la548.settings import EQBandSettings, LimiterSettings, decode_settings  # noqa: E402
 
 RATE = 48000
 FIXTURE = Path(__file__).parent / "fixtures" / "read_group_sample.bin"
@@ -204,6 +205,19 @@ def test_restore_rewrites_changed_controls_including_out_of_range_factory_blocks
     sent = {(call[2]["module_id"], call[1]) for call in transport.calls if call[0] == Opcode.WRITE_MODULE_ID}
     assert (3, (0).to_bytes(2, "little")) in sent  # delay back to 0 ms
     assert (40, factory.raw) in sent  # the exact factory bytes, not a re-encoding
+
+
+def test_restore_puts_back_a_limiters_exact_bytes_including_its_unused_ratio_slot():
+    stored = decode_settings(FIXTURE.read_bytes())
+    key = ControlKey(True, 2, "limiter")
+    raw = codecs.limiter_struct.encode((-6.0, 1.0, 100.0, True, 1))
+    raw = raw[:6] + b"\x80\x00" + raw[8:]
+    baseline = replace_control(stored, key, LimiterSettings(*codecs.limiter_struct.decode(raw), raw=raw))
+    changed = replace_control(baseline, key, replace(baseline.outputs[2].limiter, threshold_db=-20.0))
+    client, transport = _client_reading([changed, baseline])
+
+    assert restore_settings(client, baseline) == (key,)
+    assert [call[1] for call in transport.calls if call[0] == Opcode.WRITE_MODULE_ID] == [raw]
 
 
 def test_restore_reports_controls_that_did_not_come_back():

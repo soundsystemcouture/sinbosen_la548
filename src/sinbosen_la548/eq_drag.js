@@ -1,10 +1,9 @@
 // Gradio HTML controller: the overlay never adds traces to the exported figure.
-let host = document.querySelector('#response-main');
-host.style.position = 'relative';
+// Gradio may run this before it has built the plot, so getPlot() finds the host later.
+let host = null;
 const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
 svg.classList.add('eq-handle-overlay');
 Object.assign(svg.style, {position: 'absolute', inset: '0', zIndex: '10', pointerEvents: 'none', overflow: 'hidden'});
-host.appendChild(svg);
 let message = element.querySelector('.drag-message');
 let metadata = {}, plot = null, drag = null, timer = null, frame = null;
 let busy = false, lastPreview = 0, plotWork = Promise.resolve();
@@ -36,11 +35,13 @@ function getPlot() {
         node.querySelector('.js-plotly-plot')).sort((a, b) =>
         b.getBoundingClientRect().height - a.getBoundingClientRect().height)[0];
     if (currentHost && currentHost !== host) {
-        resize.unobserve(host); observer.disconnect();
+        if (host) resize.unobserve(host);
+        observer.disconnect();
         host = currentHost; host.style.position = 'relative'; host.appendChild(svg);
         resize.observe(host); observer.observe(host, {childList: true, subtree: true});
         drawingKey = '';
     }
+    if (!host) return null;
     const next = host.querySelector('.js-plotly-plot');
     if (next !== plot) {
         plot = next;
@@ -232,16 +233,15 @@ window.addEventListener('pointermove', move, {passive: false});
 window.addEventListener('pointerup', up);
 window.addEventListener('pointercancel', cancel);
 window.addEventListener('keydown', key);
-const resize = new ResizeObserver(redraw); resize.observe(host);
+const resize = new ResizeObserver(redraw);
 const observer = new MutationObserver(records => {
     if (records.some(record => record.target !== svg && !svg.contains(record.target))) redraw();
 });
-observer.observe(host, {childList: true, subtree: true});
 watch('value', readMetadata);
 readMetadata();
-// Remove handlers when Gradio unmounts this controller.
+// Wait for the plot, and remove handlers when Gradio unmounts this controller.
 const removal = new MutationObserver(() => {
-    if (element.isConnected) return;
+    if (element.isConnected) { if (!host) redraw(); return; }
     window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
     window.removeEventListener('pointercancel', cancel); window.removeEventListener('keydown', key);
     resize.disconnect(); observer.disconnect(); removal.disconnect(); svg.remove();

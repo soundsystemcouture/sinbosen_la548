@@ -16,7 +16,8 @@ no runtime dependencies. `--demo` documents the default behavior.
 
 ## Connect, preview, Apply, Live
 
-Enter the DSP IP address and **Connect**. Connection reads the lock state and
+Enter the DSP's IP address, or `usb` for an LA448 on USB (needs `uv sync --extra ui --extra usb`; see
+the README), and **Connect**. Connection reads the lock state and
 actual snapshot without changing settings. Unsupported or malformed snapshots
 are refused. The current layout is DA0408X: 4 inputs, 8 outputs, 7 input EQ
 bands, and 15 output EQ bands. This is a validated snapshot layout rather than
@@ -167,8 +168,9 @@ input expander/dynamic EQ/source/shifter, and FIR parameters on both directions.
 Edit the Value column and **Preview block changes**. Boolean values are `true`
 or `false`; whole-block codec validation occurs before staging. Disabled hardware
 readback may contain out-of-range dynamics values: replace those with valid values
-before staging that block. Unused dynamics bytes are preserved by refusing writes
-when the current client cannot preserve them.
+before staging that block. A compressor or expander whose unused detection byte is
+not 0 is refused, because a write would overwrite it. A limiter write sets the
+limiter's unused ratio slot to 0; factory limiters store another value there.
 
 Block descriptions explain verified enums and remaining uncertainty, including
 which FIR frequency field is the low-pass and high-pass corner. On the DA0408X,

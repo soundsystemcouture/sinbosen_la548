@@ -45,9 +45,13 @@ from sinbosen_la548.registry import (
     xover_struct_spec,
 )
 from sinbosen_la548.service import ControlKey, DSPService, changes, normalize_control
-from sinbosen_la548.settings import DeviceSettings
+from sinbosen_la548.settings import DeviceSettings, LimiterSettings
 
 _RAW: Codec[bytes] = Codec(encode=bytes, decode=bytes)
+
+
+class RestoreIncomplete(RuntimeError):
+    """The unit answered, and its readback still differs from the baseline."""
 
 
 def spec_for(key: ControlKey) -> ParamSpec[Any]:
@@ -85,9 +89,13 @@ def write_control(client: Client, key: ControlKey, value: object) -> None:
         raw = getattr(value, "raw", b"")
         if not raw:
             raise
-        client._write_param(replace(spec_for(key), codec=_RAW), key.channel, bytes(raw))
+        _write_raw(client, key, raw)
         return
     DSPService._write(client, key, normalized)
+
+
+def _write_raw(client: Client, key: ControlKey, raw: bytes) -> None:
+    client._write_param(replace(spec_for(key), codec=_RAW), key.channel, bytes(raw))
 
 
 def restore_settings(client: Client, baseline: DeviceSettings) -> tuple[ControlKey, ...]:
@@ -95,9 +103,14 @@ def restore_settings(client: Client, baseline: DeviceSettings) -> tuple[ControlK
     readback. Returns the keys written; raises if any still differ."""
     pending = changes(client.read_settings(), baseline)
     for change in pending:
-        write_control(client, change.key, change.after)
+        if isinstance(change.after, LimiterSettings):
+            # A normal limiter write zeroes the unused ratio slot, which factory limiters store as non-zero.
+            _write_raw(client, change.key, change.after.raw)
+        else:
+            write_control(client, change.key, change.after)
     remaining = changes(client.read_settings(), baseline) if pending else ()
     if remaining:
         labels = ", ".join(change.key.label for change in remaining)
-        raise RuntimeError(f"restore left {len(remaining)} controls different from the pre-test snapshot: {labels}")
+        raise RestoreIncomplete(
+            f"restore left {len(remaining)} controls different from the pre-test snapshot: {labels}")
     return tuple(change.key for change in pending)

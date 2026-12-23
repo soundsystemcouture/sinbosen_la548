@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
-from . import codecs
+from . import codecs, usb
 from .client import Client
 from .fir_adapter import FIRParameters
 from .settings import (
@@ -101,6 +101,11 @@ def _semantic(value: object) -> object:
     return value
 
 
+def same_value(a: object, b: object) -> bool:
+    """True when two control values are equal, ignoring the raw wire bytes."""
+    return _semantic(a) == _semantic(b)
+
+
 def validated_fir_coefficients(data: bytes) -> bytes:
     """Validate one complete DA0408X FIR coefficient block before any write."""
     if not isinstance(data, bytes) or len(data) != 2048:
@@ -126,14 +131,17 @@ def restore_fir_coefficients(client: Client, channel: int, coefficients: bytes, 
                              before_write: Callable[[], None] | None = None) -> DeviceSettings:
     """Write one FIR coefficient block with lock check, backup, verify and rollback.
 
-    Shared by DSPService.restore_fir_backup and the CLI. Lock or preflight
-    failures raise before anything is written; `before_write` runs just
+    Shared by DSPService.restore_fir_backup and the CLI. A link that can't
+    carry the write raises NotImplementedError before anything is sent, and
+    lock or preflight failures raise before anything is written; `before_write` runs just
     before the write, so a caller can tell a preflight failure from an
     unknown write outcome. A readback mismatch, or a change to the main
     settings snapshot, restores the backed-up block and raises
     FIRRestoreError. Returns the verified post-restore settings readback.
     """
     desired = validated_fir_coefficients(coefficients)
+    if not client.can_write_fir_coefs:
+        raise NotImplementedError("FIR coefficients cannot be restored over USB; nothing was read or written")
     if client.read_lock_state().locked:
         raise PermissionError("device is locked; writes are disabled")
     settings_before = client.read_settings()
@@ -230,10 +238,9 @@ def _finite_values(value: object) -> None:
 
 
 def _check_unused(value: object) -> None:
+    # The limiter's unused ratio slot is not checked: factory limiters store 0x0080 there, and a write sends 0.
     if isinstance(value, (CompressorSettings, ExpanderSettings)) and value.raw and value.raw[9] != 0:
         raise ValueError("cannot preserve unused dynamics bytes through the current write API")
-    if isinstance(value, LimiterSettings) and value.raw and value.raw[6:8] != b"\x00\x00":
-        raise ValueError("cannot preserve unused limiter bytes through the current write API")
 
 
 def normalize_control(key: ControlKey, value: object) -> object:
@@ -352,6 +359,12 @@ class DSPService:
         with self._lock:
             state = self._state(token)
             pending = changes(state.baseline, state.draft) if not state.demo else ()
+            # `usb` names whichever unit is attached, so compare and remember its serial.
+            try:
+                ip = usb.resolve_address(ip)
+            except Exception:
+                self.close()  # like any failed connect: no Live edits to the previous unit
+                raise
             if pending and state.host is not None and state.host != ip:
                 raise ValueError("revert pending edits before connecting to a different device")
             self.close()
@@ -576,7 +589,7 @@ class DSPService:
             try:
                 settings_after = restore_fir_coefficients(self._client, channel, desired, output=output,
                                                           before_write=before_write)
-            except PermissionError:
+            except (PermissionError, NotImplementedError):
                 raise
             except FIRRestoreError as exc:
                 if exc.restored is None:

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from sinbosen_la548 import usb
 from sinbosen_la548.client import Client, LockState
 from sinbosen_la548.protocol import Opcode
 from sinbosen_la548.service import ControlKey, DSPService, controls, normalize_control, replace_control
@@ -417,6 +418,30 @@ def test_unused_advanced_fields_cannot_be_overwritten(rig):
         normalize_control(ControlKey(True, 0, "compressor"), comp)
 
 
+def test_a_factory_limiter_can_be_edited_and_its_unused_ratio_slot_is_sent_as_zero():
+    # Factory limiters store 0x0080 in the ratio slot the limiter does not use.
+    snapshot = decode_settings((Path(__file__).parent / "fixtures" / "read_group_sample.bin").read_bytes())
+    key, factory = ControlKey(True, 2, "limiter"), snapshot.outputs[2].limiter
+    assert factory.raw[6:8] == b"\x80\x00"
+    device = Device(snapshot)
+
+    def set_limiter(channel, **values):
+        device.writes.append((key, values))
+        written = normalize_control(key, replace(factory, **values))
+        assert written.raw[6:8] == b"\x00\x00"
+        device.settings = replace_control(device.settings, key, written)
+
+    device.client.set_limiter.side_effect = set_limiter
+    service = DSPService(snapshot, client_factory=lambda ip: device.client)
+    token = service.new_session()
+    service.connect(token, "127.0.0.1")
+    service.stage(token, key, replace(factory, threshold_db=-12.0, enabled=True))
+    result = service.apply(token)
+    assert result.applied == (key,) and result.verified and not result.errors and not result.pending
+    assert len(device.writes) == 1
+    assert service.view(token).baseline.outputs[2].limiter.threshold_db == -12.0
+
+
 def test_reads_and_writes_are_serialized(rig):
     service, token, device = rig
     service.connect(token, "127.0.0.1")
@@ -566,3 +591,45 @@ def test_apply_with_an_invalid_limiter_detection_type_sends_no_packets():
     with pytest.raises(ValueError, match="detection_type"):
         service.apply(token)
     assert transport.calls == []
+
+
+def test_drafts_do_not_carry_over_to_another_usb_unit(rig, monkeypatch):
+    # Both units are addressed as plain `usb`; only the serial tells them apart.
+    service, token, device = rig
+    attached = ["AAAA"]
+    monkeypatch.setattr(usb, "resolve_address", lambda address: f"usb:{attached[0]}")
+    service.connect(token, "usb")
+    service.stage(token, ControlKey(True, 0, "delay"), 3)
+    service.connect(token, "usb")  # the same unit keeps the draft
+    assert len(service.view(token).pending) == 1
+    attached[0] = "BBBB"
+    with pytest.raises(ValueError, match="different device"):
+        service.connect(token, "usb")
+    assert len(service.view(token).pending) == 1
+
+
+def test_a_failed_usb_connect_ends_live_and_the_previous_connection(rig, monkeypatch):
+    service, token, device = rig
+    service.connect(token, "127.0.0.1")
+    service.set_live(token, True)
+
+    def no_unit(address: str) -> str:
+        raise usb.USBSetupError("no LA448 found on USB")
+
+    monkeypatch.setattr(usb, "resolve_address", no_unit)
+    with pytest.raises(ConnectionError, match="no LA448"):
+        service.connect(token, "usb")
+    view = service.view(token)
+    assert not view.live and not view.connected
+    device.client.close.assert_called_once()
+
+
+def test_fir_restore_over_usb_is_refused_without_touching_the_unit_or_the_connection(rig):
+    service, token, device = rig
+    service.connect(token, "127.0.0.1")
+    device.client.can_write_fir_coefs = False
+    with pytest.raises(NotImplementedError, match="over USB"):
+        service.restore_fir_backup(token, _fir_payload(), channel=0, output=True)
+    device.client.read_fir_coefs.assert_not_called()
+    device.client.write_fir_coefs.assert_not_called()
+    assert service.view(token).connected

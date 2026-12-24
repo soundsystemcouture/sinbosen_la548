@@ -648,6 +648,10 @@ Range 0-1200 ms (raw 0-6150), the same for inputs and outputs.
 `Client.set_delay(channel_id, ms, *, output=False)` and CLI
 `set-delay ip channel ms [--output]`.
 
+The unit plays the nearest whole sample at 96 kHz, so settings below 50 ms sound
+in 1/96 ms steps: 0.37 ms measured 0.3750 ms (36 samples). See
+[FILTER_MODELS.md](FILTER_MODELS.md), "Delay: whole samples".
+
 **Confirmed on hardware (`hardware_test/test_30_delay.py`).** The test
 sweeps 0, 25, 49.5, 50, 75, 300 and 1000 ms on an input and an output,
 straddling the 49/50 ms formula boundary, and measures the time-of-flight
@@ -683,7 +687,9 @@ channels within one simultaneous capture instead.
 All eight slopes are active for all three families. The odd-order
 Linkwitz-Riley selections (6, 18, 30, 42 dB/oct) are nonstandard firmware
 modes, not invalid values; they measure approximately -6 dB at the
-configured frequency. Bessel filters sit at -3 dB at the configured cutoff
+configured frequency. Butterworth 12 and 24 and Linkwitz-Riley 24 and 48
+use rounded section Qs, so Linkwitz-Riley 48 sits at -5.62 dB, not -6.02 dB,
+at the configured frequency. Bessel filters sit at -3 dB at the configured cutoff
 for both HP and LP (magnitude-normalised). Bessel low-pass matches a
 magnitude-normalised Bessel model within about 0.01-0.09 dB over
 500 Hz-4 kHz; Bessel high-pass needs calibrated first- and second-order

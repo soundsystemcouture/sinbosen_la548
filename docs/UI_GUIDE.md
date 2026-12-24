@@ -99,14 +99,15 @@ output 1, or 2.399 ms after a Kaiser 21 dB FIR write; see
 
 Coefficients are estimates: RBJ peaking (Q-corrected against hardware), measured shelf shapes,
 first- and second-order allpass/a negative-gain notch (with its measured
-bandwidth switch at -6 dB), digital Butterworth, doubled Butterworth for
-standard even-order Linkwitz–Riley, measured firmware-specific odd-order
+bandwidth switch at -6 dB), Butterworth and even-order Linkwitz–Riley with the
+unit's own rounded section Qs, measured firmware-specific odd-order
 Linkwitz–Riley sections, magnitude-normalized Bessel low-pass, and Bessel
 high-pass sections calibrated against the LA548. See
 [FILTER_MODELS.md](FILTER_MODELS.md) for measurement coverage and limits.
 The models run at 96 kHz, the DSP rate confirmed on hardware (see
-[PROTOCOL.md](PROTOCOL.md) "Sample rate and clock offset"). Delay phase
-and pure-delay group delay are calculated analytically; per-section
+[PROTOCOL.md](PROTOCOL.md) "Sample rate and clock offset"), with coefficients
+rounded to single precision as in the unit. A delay is drawn as the whole number
+of samples the unit plays, so a 0.37 ms setting shows as 0.375 ms. Per-section
 continuous phase prevents long-delay/cascade unwrap errors.
 
 Shelf Q is stored by the device but has no measured effect. Shelf slope 0

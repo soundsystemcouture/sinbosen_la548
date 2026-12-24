@@ -42,6 +42,15 @@ _LR_ODD_DAMPING: dict[int, tuple[float, ...]] = {
     7: (0.453134315, 0.92592592593, 0.453134315),
 }
 
+# Section Qs the LA548 uses in place of the textbook Butterworth values, by
+# order: 0.7071, and 1.3066 / 0.5412. Fitted to HP/LP captures at up to six
+# cutoffs. Orders without an entry use the textbook Qs: order 3's (1.0) is
+# confirmed, orders 5-8 are unmeasured.
+_BUTTERWORTH_Q: dict[int, tuple[float, ...]] = {2: (0.71,), 4: (1.31, 0.54)}
+# Even-order Linkwitz-Riley is a Butterworth of half the order, squared, except
+# that LR 48's first section has its own Q: 1.34, not Butterworth 24's 1.31.
+_LR_HALF_Q: dict[int, tuple[float, ...]] = {**_BUTTERWORTH_Q, 4: (1.34, 0.54)}
+
 
 @dataclass(frozen=True)
 class Response:
@@ -138,6 +147,10 @@ def phase_group_delay(frequencies: FloatArray, phase: FloatArray) -> FloatArray:
 
 def _sos_response(sos: FloatArray, frequencies: FloatArray, sample_rate_hz: int,
                   notes: tuple[str, ...] = ()) -> Response:
+    # The device holds coefficients in single precision, normalized to a0 = 1.
+    # Below about 70 Hz that shifts a filter by up to 0.12 dB / 2.3 degrees.
+    # Every caller passes normalized sections, computed in double precision.
+    sos = sos.astype(np.float32).astype(np.float64)
     transfer = np.ones(len(frequencies), dtype=np.complex128)
     phase = np.zeros(len(frequencies), dtype=np.float64)
     # Sum each section's continuous phase rather than unwrap the entire cascade.
@@ -233,18 +246,34 @@ def eq_response(band: EQBandSettings, frequencies: FloatArray, *, sample_rate_hz
     return _sos_response(sos, frequencies, sample_rate_hz, notes=notes)
 
 
+def _first_order_section(cutoff_hz: float, band: str, sample_rate_hz: int) -> list[float]:
+    t = np.tan(np.pi * cutoff_hz / sample_rate_hz)
+    b = [1 / (1 + t), -1 / (1 + t)] if band == "hp" else [t / (1 + t), t / (1 + t)]
+    return [*b, 0, 1, (t - 1) / (t + 1), 0]
+
+
+def _second_order_section(cutoff_hz: float, q: float, band: str, sample_rate_hz: int) -> list[float]:
+    omega = 2 * np.pi * cutoff_hz / sample_rate_hz
+    c = np.cos(omega)
+    alpha = np.sin(omega) / (2 * q)
+    b = [(1 + c) / 2, -(1 + c), (1 + c) / 2] if band == "hp" else [(1 - c) / 2, 1 - c, (1 - c) / 2]
+    return [x / (1 + alpha) for x in (*b, 1 + alpha, -2 * c, 1 - alpha)]
+
+
 def _bessel_highpass_sos(order: int, cutoff_hz: float, sample_rate_hz: int) -> FloatArray:
-    sections = []
-    for scale, q in _BESSEL_HP_SECTIONS[order]:
-        omega = 2 * np.pi * cutoff_hz * scale / sample_rate_hz
-        if q is None:
-            t = np.tan(omega / 2)
-            sections.append([1 / (1 + t), -1 / (1 + t), 0, 1, (t - 1) / (t + 1), 0])
-        else:
-            c = np.cos(omega)
-            alpha = np.sin(omega) / (2 * q)
-            section = np.array([(1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha])
-            sections.append((section / (1 + alpha)).tolist())
+    return np.asarray([
+        _first_order_section(cutoff_hz * scale, "hp", sample_rate_hz) if q is None
+        else _second_order_section(cutoff_hz * scale, q, "hp", sample_rate_hz)
+        for scale, q in _BESSEL_HP_SECTIONS[order]
+    ], dtype=np.float64)
+
+
+def _butterworth_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int,
+                     device_q: dict[int, tuple[float, ...]] = _BUTTERWORTH_Q) -> FloatArray:
+    qs = device_q.get(order) or tuple(
+        1 / (2 * np.sin(np.pi * (2 * k + 1) / (2 * order))) for k in range(order // 2))
+    sections = [_first_order_section(cutoff_hz, band, sample_rate_hz)] if order % 2 else []
+    sections += [_second_order_section(cutoff_hz, q, band, sample_rate_hz) for q in qs]
     return np.asarray(sections, dtype=np.float64)
 
 
@@ -253,22 +282,9 @@ def _lr_odd_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int) ->
     # both sides are -6 dB at the configured crossover.  Higher odd orders use
     # an unshifted first-order section followed by the _LR_ODD_DAMPING biquads.
     first_scale = (1.732 if band == "hp" else 1 / 1.732) if order == 1 else 1.0
-    omega = 2 * np.pi * cutoff_hz * first_scale / sample_rate_hz
-    t = np.tan(omega / 2)
-    if band == "hp":
-        sections = [[1 / (1 + t), -1 / (1 + t), 0, 1, (t - 1) / (t + 1), 0]]
-    else:
-        sections = [[t / (1 + t), t / (1 + t), 0, 1, (t - 1) / (t + 1), 0]]
-    omega = 2 * np.pi * cutoff_hz / sample_rate_hz
-    c, s = np.cos(omega), np.sin(omega)
-    for damping in _LR_ODD_DAMPING.get(order, ()):
-        alpha = damping * s
-        if band == "hp":
-            numerator = np.array([(1 + c) / 2, -(1 + c), (1 + c) / 2])
-        else:
-            numerator = np.array([(1 - c) / 2, 1 - c, (1 - c) / 2])
-        denominator = np.array([1 + alpha, -2 * c, 1 - alpha])
-        sections.append(np.r_[numerator / denominator[0], denominator / denominator[0]].tolist())
+    sections = [_first_order_section(cutoff_hz * first_scale, band, sample_rate_hz)]
+    sections += [_second_order_section(cutoff_hz, 1 / (2 * damping), band, sample_rate_hz)
+                 for damping in _LR_ODD_DAMPING.get(order, ())]
     return np.asarray(sections, dtype=np.float64)
 
 
@@ -283,7 +299,6 @@ def crossover_response(block: CrossoverSettings, band: str, frequencies: FloatAr
     if block.filter_type not in (0, 1, 2) or block.slope_db_per_oct not in range(6, 49, 6):
         return _make_response(frequencies, np.ones(len(frequencies), dtype=np.complex128), complete=False,
                               notes=("Unsupported crossover family or slope omitted.",))
-    btype = "highpass" if band == "hp" else "lowpass"
     if not 0 < block.freq_hz < sample_rate_hz / 2:
         raise ValueError("invalid crossover frequency")
     notes: tuple[str, ...] = ()
@@ -297,12 +312,12 @@ def crossover_response(block: CrossoverSettings, band: str, frequencies: FloatAr
             notes = ("Bessel highpass uses sections calibrated against LA548 hardware; "
                      "see docs/FILTER_MODELS.md for the measured ranges.",)
         else:
-            sos = signal.bessel(order, block.freq_hz, btype=btype, norm="mag", fs=sample_rate_hz, output="sos")
+            sos = signal.bessel(order, block.freq_hz, btype="lowpass", norm="mag", fs=sample_rate_hz, output="sos")
+    elif block.filter_type == 1:
+        half = _butterworth_sos(order // 2, block.freq_hz, band, sample_rate_hz, _LR_HALF_Q)
+        sos = np.concatenate([half, half])
     else:
-        sos = signal.butter(order // 2 if block.filter_type == 1 else order, block.freq_hz,
-                            btype=btype, fs=sample_rate_hz, output="sos")
-        if block.filter_type == 1:
-            sos = np.concatenate([sos, sos])
+        sos = _butterworth_sos(order, block.freq_hz, band, sample_rate_hz)
     return _sos_response(np.asarray(sos, dtype=np.float64), frequencies, sample_rate_hz, notes=notes)
 
 
@@ -348,17 +363,27 @@ def sum_responses(*responses: Response) -> Response:
                           reference_peak=reference_peak)
 
 
+def played_delay_ms(delay_ms: float, *, sample_rate_hz: int = 96000) -> float:
+    """The delay the device plays for a stored setting: the nearest whole sample.
+
+    Settings below 50 ms are stored in 0.01 ms steps but sound in steps of
+    1/96 ms: 0.37 ms plays as 36 samples, 0.375 ms.
+    """
+    return round(delay_ms * sample_rate_hz / 1000) * 1000 / sample_rate_hz
+
+
 def channel_response(channel: ChannelSettings, frequencies: FloatArray | None = None,
                      *, sample_rate_hz: int = 96000) -> ChannelResponse:
     frequencies = frequency_grid(sample_rate_hz=sample_rate_hz) if frequencies is None else frequencies
     _validate_frequencies(frequencies, sample_rate_hz)
     base = channel.base
-    phase = -2 * np.pi * frequencies * base.delay_ms / 1000 + (np.pi if base.inverted else 0)
+    delay_ms = played_delay_ms(base.delay_ms, sample_rate_hz=sample_rate_hz)
+    phase = -2 * np.pi * frequencies * delay_ms / 1000 + (np.pi if base.inverted else 0)
     level = 0 if base.muted else 10 ** (base.gain_db / 20)
     transfer = np.asarray(level * np.exp(1j * phase), dtype=np.complex128)
     contributions: list[tuple[str, Response]] = [
         ("Gain / polarity / delay", _make_response(frequencies, transfer, phase,
-         group_delay_ms=np.full(len(frequencies), base.delay_ms, dtype=np.float64)))
+         group_delay_ms=np.full(len(frequencies), delay_ms, dtype=np.float64)))
     ]
     for name, block in (("HP crossover", channel.hp), ("LP crossover", channel.lp)):
         if block is not None and block.enabled:

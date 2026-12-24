@@ -15,6 +15,7 @@ from sinbosen_la548.response import (  # noqa: E402
     normalize_eq,
     normalize_xover,
     path_response,
+    played_delay_ms,
     sum_responses,
 )
 from sinbosen_la548.settings import CrossoverSettings, EQBandSettings, decode_settings  # noqa: E402
@@ -33,7 +34,8 @@ def test_allpass_unity_magnitude_and_center_phase():
     frequencies = np.array([100.0, 1000.0, 10000.0])
     response = eq_response(band(), frequencies)
     assert np.max(np.abs(response.magnitude_db)) < 1e-9
-    assert abs(response.phase_deg[1]) == pytest.approx(180, abs=1e-9)
+    # Single-precision coefficients put the center a hair off the setting.
+    assert abs(response.phase_deg[1]) == pytest.approx(180, abs=0.001)
     assert response.phase_unwrapped_deg[2] < response.phase_unwrapped_deg[0]
 
 
@@ -48,7 +50,7 @@ def test_allpass_q_changes_phase_transition():
 @pytest.mark.parametrize("gain", [-12, 0, 12])
 def test_peaking_center_gain(gain):
     response = eq_response(band(type=0, gain=gain), np.array([100.0, 1000.0, 10000.0]))
-    assert response.magnitude_db[1] == pytest.approx(gain, abs=1e-9)
+    assert response.magnitude_db[1] == pytest.approx(gain, abs=1e-4)
 
 
 @pytest.mark.parametrize("type,low,high", [(1, 12, 0), (2, 0, 12)])
@@ -58,13 +60,42 @@ def test_shelf_limits(type, low, high):
     assert response.magnitude_db[-1] == pytest.approx(high, abs=0.001)
 
 
-@pytest.mark.parametrize("family,corner_db", [(0, -3.0102999566), (1, -6.0205999132)])
+# At the corner a section's gain is its Q, so these are products of the device's
+# section Qs. Only the first-order and Q 1 cases sit at the textbook -3/-6 dB.
+@pytest.mark.parametrize("family,slope,corner_gain", [
+    (0, 6, 0.5 ** 0.5), (0, 12, 0.71), (0, 18, 0.5 ** 0.5), (0, 24, 1.31 * 0.54),
+    (1, 12, 0.5), (1, 24, 0.71 ** 2), (1, 36, 0.5), (1, 48, (1.34 * 0.54) ** 2),
+])
 @pytest.mark.parametrize("name", ["hp", "lp"])
-def test_crossover_corner(family, corner_db, name):
-    block = CrossoverSettings(1000, family, 24, True, b"")
+def test_crossover_corner(family, slope, corner_gain, name):
+    block = CrossoverSettings(1000, family, slope, True, b"")
     response = crossover_response(block, name, np.array([100.0, 1000.0, 10000.0]))
-    assert response.magnitude_db[1] == pytest.approx(corner_db, abs=1e-7)
-    assert response.magnitude_db[0 if name == "hp" else 2] < -60
+    assert response.magnitude_db[1] == pytest.approx(20 * np.log10(corner_gain), abs=1e-3)
+    assert response.magnitude_db[0 if name == "hp" else 2] < -3 * slope
+
+
+@pytest.mark.parametrize("slope", [30, 36, 42, 48])
+@pytest.mark.parametrize("name", ["hp", "lp"])
+def test_unmeasured_butterworth_slopes_stay_textbook(slope, name):
+    response = crossover_response(CrossoverSettings(1000, 0, slope, True, b""), name,
+                                  np.array([500.0, 1000.0, 2000.0]))
+    assert response.magnitude_db[1] == pytest.approx(-3.0103, abs=1e-3)
+
+
+@pytest.mark.parametrize("name", ["hp", "lp"])
+def test_low_corner_uses_single_precision_coefficients(name):
+    # The poles sit so close to z = 1 at 26 Hz that rounding a1 and a2 to
+    # float32 moves the curve; the 26 Hz recordings follow the rounded one.
+    f = np.array([20.0, 26.0, 40.0])
+    response = crossover_response(CrossoverSettings(26, 0, 12, True, b""), name, f)
+    w = 2 * np.pi * 26 / 96000
+    alpha = np.sin(w) / (2 * 0.71)
+    a1 = float(np.float32(-2 * np.cos(w) / (1 + alpha)))
+    a2 = float(np.float32((1 - alpha) / (1 + alpha)))
+    gain = float(np.float32((1 + (1 if name == "hp" else -1) * np.cos(w)) / 2 / (1 + alpha)))
+    z = np.exp(-2j * np.pi * f / 96000)
+    expected = gain * (1 + (-z if name == "hp" else z)) ** 2 / (1 + a1 * z + a2 * z * z)
+    assert np.max(np.abs(response.transfer / expected - 1)) < 1e-6
 
 
 @pytest.mark.parametrize("family", [0, 1, 2])
@@ -80,8 +111,20 @@ def test_delay_phase_and_group_delay_are_analytic(settings, delay):
     channel = settings.outputs[2]
     channel = replace(channel, base=replace(channel.base, delay_ms=delay))
     response = channel_response(channel).total
-    assert np.allclose(response.group_delay_ms, delay, atol=1e-10)
-    assert np.allclose(response.phase_unwrapped_deg, -360 * response.frequencies * delay / 1000)
+    played = played_delay_ms(delay)
+    assert np.allclose(response.group_delay_ms, played, atol=1e-10)
+    assert np.allclose(response.phase_unwrapped_deg, -360 * response.frequencies * played / 1000)
+
+
+@pytest.mark.parametrize("setting,samples", [(0, 0), (0.01, 1), (0.37, 36), (1, 96), (49.99, 4799),
+                                             (50, 4800), (1200, 115200)])
+def test_delay_plays_the_nearest_whole_sample(setting, samples):
+    assert played_delay_ms(setting) == samples * 1000 / 96000
+
+
+def test_no_delay_setting_falls_between_two_samples():
+    # So how the device breaks a tie can't matter. In hundredths: raw * 96 / 100 samples.
+    assert all(raw * 96 % 100 != 50 for raw in range(5000))
 
 
 def test_cascade_preserves_long_delay_and_allpass(settings):
@@ -119,11 +162,14 @@ def test_sum_preserves_shared_long_delay_phase(settings):
     assert np.allclose(summed.group_delay_ms, 1200)
 
 
-def test_lr24_complementary_sum_is_flat():
+def test_lr24_sides_sum_to_a_small_bump_at_the_crossover():
+    # Section Q 0.71 rather than 0.7071: 2 * 0.71 ** 2 = +0.071 dB, falling away on both sides.
     frequencies = frequency_grid()
     block = CrossoverSettings(1000, 1, 24, True, b"")
     summed = sum_responses(crossover_response(block, "hp", frequencies), crossover_response(block, "lp", frequencies))
-    assert np.max(np.abs(summed.magnitude_db)) < 1e-9
+    assert np.max(summed.magnitude_db) == pytest.approx(20 * np.log10(2 * 0.71 ** 2), abs=1e-3)
+    assert np.min(summed.magnitude_db) > -0.001
+    assert frequencies[np.argmax(summed.magnitude_db)] == pytest.approx(1000, rel=0.01)
 
 
 def test_mute_masks_phase(settings):

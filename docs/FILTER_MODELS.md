@@ -14,6 +14,82 @@ was 0.00981 dB / 0.07023 degrees. These captures are retained in
 response regression test. The full settings snapshot was restored exactly
 afterwards; this confirms selected input/output parity, not all bands or ranges.
 
+## Coefficients are single precision
+
+The unit runs each filter as first- and second-order sections whose
+coefficients are IEEE single-precision floats, normalized to `a0 = 1`. The
+model computes every section in double precision, normalizes it, then rounds
+all its coefficients to `float32` before evaluating the response.
+
+This matters at low frequencies, where a section's poles sit close to `z = 1`
+and one rounding step of `a1` moves the filter visibly. Without the rounding
+the model is off by up to 0.12 dB / 2.3 degrees below about 70 Hz: at 26 Hz
+for a Linkwitz–Riley high-pass, at 25 Hz for a second-order allpass. For eight
+such curves the rounded coefficients fit the recordings as closely as any of
+their neighbors within two rounding steps. Unrounded ones have 6 to 50 times
+the error. No fixed-point format with 20 to 30 fractional bits fits the four
+Linkwitz–Riley 24 sweeps at 26, 43 and 70 Hz.
+
+First-order sections are rounded the same way, but that is an assumption. It
+changes them by less than 0.0001 dB, too little to measure.
+
+## Butterworth and even-order Linkwitz–Riley: rounded section Qs
+
+An even-order Linkwitz–Riley filter is a Butterworth of half the order applied
+twice. The unit's section Qs are not the textbook values:
+
+| Mode | Textbook Q | Unit's Q | At the corner |
+| --- | --- | --- | --- |
+| Butterworth 12 | 0.7071 | **0.71** | -2.975 dB, not -3.010 |
+| Butterworth 24 | 1.3066, 0.5412 | **1.31, 0.54** | -3.007 dB |
+| Linkwitz–Riley 24 | 0.7071, twice | **0.71**, twice | -5.950 dB, not -6.021 |
+| Linkwitz–Riley 48 | 1.3066, 0.5412, twice | **1.34, 0.54**, twice | -5.620 dB, not -6.021 |
+| Linkwitz–Riley 36 | first order and 1.0, twice | as textbook | -6.021 dB |
+| Linkwitz–Riley 12 | first order, twice | as textbook | -6.021 dB |
+
+Linkwitz–Riley 48 has its own first Q, 1.34. It is not Butterworth 24 squared.
+
+One consequence: the two sides of a Linkwitz–Riley 24 crossover sum to
++0.071 dB at the crossover frequency instead of exactly flat, and those of a
+Linkwitz–Riley 48 to +0.401 dB.
+
+Each Q was fitted separately to every Linkwitz–Riley sweep with a corner at
+1 kHz or above, high-pass and low-pass, and to Butterworth low-passes at 1 kHz.
+Every fit came out within 0.0005 of the value above. Butterworth high-passes at
+100 Hz and Linkwitz–Riley corners down to 26 Hz fit the same values. Earlier
+recordings of Butterworth 12 and 24 and Linkwitz–Riley 24 at 1 kHz, from
+another main board and another audio interface, agree.
+
+Butterworth 6 and 18 use the textbook sections, which Linkwitz–Riley 12 and 36
+confirm. **Butterworth 30, 36, 42 and 48 have not been measured** and use the
+textbook Qs; if the unit rounds those too, the model is slightly off there.
+
+`tests/fixtures/loop_sweep_measurements.json` retains 100 sweeps: high-passes
+from 26 Hz to 5 kHz, low-passes from 70 Hz to 10 kHz, second-order allpasses
+down to 25 Hz, bells, shelves and notches. Between 20 Hz and 20 kHz, wherever
+the filter passes more than -20 dB, the model matches 96 of them within
+0.015 dB / 0.15 degrees. The other four are three high-passes at 26 and 43 Hz
+(up to 0.022 dB / 0.38 degrees, the method's own error near the start of the
+sweep) and Bessel low-pass 24 (next section but one).
+
+## Delay: whole samples
+
+A delay is stored in 0.01 ms steps below 50 ms, but plays as the nearest whole
+sample at 96 kHz, 1/96 ms apart:
+
+| Set | Measured | Samples |
+| --- | --- | --- |
+| 0.01 ms | 0.0104 ms | 1 |
+| 0.37 ms | 0.3750 ms | 36 |
+| 20 ms | 20.0003 ms | 1920 |
+| 49.99 ms | 49.9904 ms | 4799 (49.9896 ms) |
+
+The remaining error is a clock difference of about 17 parts per million between
+the unit and the recorder. `response.played_delay_ms` gives the delay that
+plays. No setting falls halfway between two samples, so how the unit would
+round one is unknown and does not matter. These were output delays; input
+delays are assumed to round the same way.
+
 ## Notch: a bandwidth switch at -6 dB
 
 Let `g` be the configured gain in dB, `Q` the decoded wire Q, and
@@ -80,8 +156,17 @@ validation recordings. Error is checked between `fc/2` and
 `min(8*fc, 15000 Hz)`: maximum 0.018 dB / 0.147 degrees. Deep-stopband bins
 are excluded because their noise-dominated phase cannot validate filter
 coefficients. These bounds do not certify other sample rates, every cutoff,
-or different hardware/firmware. The model uses 96 kHz. Bessel low-pass
-continues to use the existing magnitude-normalized model.
+or different hardware/firmware. The model uses 96 kHz.
+
+## Bessel low-pass: ideal, with a small known error
+
+Bessel low-pass uses scipy's magnitude-normalized Bessel. At 1 kHz the 12 dB/oct
+slope matches within 0.006 dB. The 24 dB/oct slope is off by up to
+0.048 dB / 0.55 degrees, and by the same amount on two main boards, so the unit
+has its own sections here too. They are not the high-pass table mirrored, which
+misses by 1 dB. Correcting it needs recordings at other cutoffs and slopes: one
+cutoff cannot show whether the section frequencies scale before or after
+prewarping.
 
 ## Odd-order Linkwitz–Riley: firmware-specific sections
 
@@ -163,7 +248,7 @@ run without a DSP or local capture files.
 
 ```sh
 .venv/bin/python -m tools.calibrate_bessel_hp
-.venv/bin/python -m pytest -q tests/test_filter_measurements.py tests/test_shelf_measurements.py tests/test_response.py
+.venv/bin/python -m pytest -q tests/test_filter_measurements.py tests/test_loop_sweep_measurements.py tests/test_shelf_measurements.py tests/test_response.py
 ```
 
 The calibration command prints the production table from the tracked 1 kHz

@@ -30,13 +30,14 @@ their neighbors within two rounding steps. Unrounded ones have 6 to 50 times
 the error. No fixed-point format with 20 to 30 fractional bits fits the four
 Linkwitz–Riley 24 sweeps at 26, 43 and 70 Hz.
 
-First-order sections are rounded the same way, but that is an assumption. It
-changes them by less than 0.0001 dB, too little to measure.
+First-order sections (the first-order shelves and allpass, Butterworth 6 and 18,
+odd Bessel and Linkwitz–Riley) are rounded the same way, but that is an
+assumption. It changes them by less than 0.0001 dB, too little to measure.
 
 ## Butterworth and even-order Linkwitz–Riley: rounded section Qs
 
-An even-order Linkwitz–Riley filter is a Butterworth of half the order applied
-twice. The unit's section Qs are not the textbook values:
+On paper, an even-order Linkwitz–Riley filter is a Butterworth of half the
+order applied twice. The unit's section Qs are not quite the textbook values:
 
 | Mode | Textbook Q | Unit's Q | At the corner |
 | --- | --- | --- | --- |
@@ -44,12 +45,19 @@ twice. The unit's section Qs are not the textbook values:
 | Butterworth 24 | 1.3066, 0.5412 | **1.31, 0.54** | -3.007 dB |
 | Linkwitz–Riley 24 | 0.7071, twice | **0.71**, twice | -5.950 dB, not -6.021 |
 | Linkwitz–Riley 48 | 1.3066, 0.5412, twice | **1.34, 0.54**, twice | -5.620 dB, not -6.021 |
-| Linkwitz–Riley 36 | first order and 1.0, twice | as textbook | -6.021 dB |
-| Linkwitz–Riley 12 | first order, twice | as textbook | -6.021 dB |
+| Linkwitz–Riley 36 | first order and 1.0, twice | **0.5**, and 1.0 twice | -6.021 dB |
+| Linkwitz–Riley 12 | first order, twice | **0.5** | -6.021 dB |
 
 Linkwitz–Riley 48 has its own first Q, 1.34. It is not Butterworth 24 squared.
 
-One consequence: the two sides of a Linkwitz–Riley 24 crossover sum to
+Linkwitz–Riley 12 and 36 have no first-order sections: the two that a textbook
+design would have run as one second-order section of Q 0.5. The two are the same
+filter on paper, but not in single precision. With two first-order sections the
+model was off by up to 0.022 dB / 0.38 degrees near 20 Hz for high-passes at 26
+and 43 Hz. With one Q 0.5 section, and nothing fitted, the same sweeps match
+within 0.006 dB / 0.03 degrees.
+
+Another consequence of the Qs: the two sides of a Linkwitz–Riley 24 crossover sum to
 +0.071 dB at the crossover frequency instead of exactly flat, and those of a
 Linkwitz–Riley 48 to +0.401 dB.
 
@@ -60,17 +68,17 @@ Every fit came out within 0.0005 of the value above. Butterworth high-passes at
 recordings of Butterworth 12 and 24 and Linkwitz–Riley 24 at 1 kHz, from
 another main board and another audio interface, agree.
 
-Butterworth 6 and 18 use the textbook sections, which Linkwitz–Riley 12 and 36
-confirm. **Butterworth 30, 36, 42 and 48 have not been measured** and use the
-textbook Qs; if the unit rounds those too, the model is slightly off there.
+**Butterworth 6, 18, 30, 36, 42 and 48 have not been measured** and use the
+textbook sections. Butterworth 18's Q of 1.0 is the one Linkwitz–Riley 36 uses.
+If the unit rounds the others to two decimals, as it does at 12 and 24 dB/oct,
+the model is off by up to 0.07 dB at the corner of the steeper ones.
 
 `tests/fixtures/loop_sweep_measurements.json` retains 100 sweeps: high-passes
 from 26 Hz to 5 kHz, low-passes from 70 Hz to 10 kHz, second-order allpasses
 down to 25 Hz, bells, shelves and notches. Between 20 Hz and 20 kHz, wherever
-the filter passes more than -20 dB, the model matches 96 of them within
-0.015 dB / 0.15 degrees. The other four are three high-passes at 26 and 43 Hz
-(up to 0.022 dB / 0.38 degrees, the method's own error near the start of the
-sweep) and Bessel low-pass 24 (next section but one).
+the filter passes more than -20 dB, the model matches 99 of them within
+0.011 dB / 0.05 degrees. The other is Bessel low-pass 24 (see "Bessel
+low-pass" below).
 
 ## Delay: whole samples
 

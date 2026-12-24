@@ -98,6 +98,24 @@ def test_low_corner_uses_single_precision_coefficients(name):
     assert np.max(np.abs(response.transfer / expected - 1)) < 1e-6
 
 
+@pytest.mark.parametrize("name", ["hp", "lp"])
+@pytest.mark.parametrize("slope,qs", [(12, [0.5]), (36, [0.5, 1.0, 1.0])])
+def test_lr12_and_lr36_have_no_first_order_sections(slope, qs, name):
+    # Two first-order sections are the same filter on paper, but not once rounded: 0.4 degrees apart at 26 Hz.
+    f = np.array([20.0, 26.0, 60.0])
+    w = 2 * np.pi * 26 / 96000
+    z = np.exp(-2j * np.pi * f / 96000)
+    expected = np.ones(3, dtype=complex)
+    for q in qs:
+        alpha = np.sin(w) / (2 * q)
+        a1 = float(np.float32(-2 * np.cos(w) / (1 + alpha)))
+        a2 = float(np.float32((1 - alpha) / (1 + alpha)))
+        gain = float(np.float32((1 + (1 if name == "hp" else -1) * np.cos(w)) / 2 / (1 + alpha)))
+        expected *= gain * (1 + (-z if name == "hp" else z)) ** 2 / (1 + a1 * z + a2 * z * z)
+    response = crossover_response(CrossoverSettings(26, 1, slope, True, b""), name, f)
+    assert np.max(np.abs(response.transfer / expected - 1)) < 1e-6
+
+
 @pytest.mark.parametrize("family", [0, 1, 2])
 def test_steeper_crossover_attenuates_more(family):
     frequencies = np.array([100.0, 1000.0, 10000.0])

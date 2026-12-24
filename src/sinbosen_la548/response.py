@@ -44,12 +44,19 @@ _LR_ODD_DAMPING: dict[int, tuple[float, ...]] = {
 
 # Section Qs the LA548 uses in place of the textbook Butterworth values, by
 # order: 0.7071, and 1.3066 / 0.5412. Fitted to HP/LP captures at up to six
-# cutoffs. Orders without an entry use the textbook Qs: order 3's (1.0) is
-# confirmed, orders 5-8 are unmeasured.
+# cutoffs. Orders without an entry use the textbook Qs: Linkwitz-Riley 36 has
+# the same 1.0 as order 3; orders 5-8 are unmeasured.
 _BUTTERWORTH_Q: dict[int, tuple[float, ...]] = {2: (0.71,), 4: (1.31, 0.54)}
-# Even-order Linkwitz-Riley is a Butterworth of half the order, squared, except
-# that LR 48's first section has its own Q: 1.34, not Butterworth 24's 1.31.
-_LR_HALF_Q: dict[int, tuple[float, ...]] = {**_BUTTERWORTH_Q, 4: (1.34, 0.54)}
+# Even-order Linkwitz-Riley, by order: second-order sections only. Orders 2 and
+# 6 run their two first-order halves as one section of Q 0.5, which rounds
+# differently in single precision and so shows below about 70 Hz. Order 8's
+# first Q is its own: 1.34, not Butterworth 24's 1.31.
+_LR_EVEN_Q: dict[int, tuple[float, ...]] = {
+    2: (0.5,),
+    4: (0.71, 0.71),
+    6: (0.5, 1.0, 1.0),
+    8: (1.34, 0.54, 1.34, 0.54),
+}
 
 
 @dataclass(frozen=True)
@@ -268,9 +275,8 @@ def _bessel_highpass_sos(order: int, cutoff_hz: float, sample_rate_hz: int) -> F
     ], dtype=np.float64)
 
 
-def _butterworth_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int,
-                     device_q: dict[int, tuple[float, ...]] = _BUTTERWORTH_Q) -> FloatArray:
-    qs = device_q.get(order) or tuple(
+def _butterworth_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int) -> FloatArray:
+    qs = _BUTTERWORTH_Q.get(order) or tuple(
         1 / (2 * np.sin(np.pi * (2 * k + 1) / (2 * order))) for k in range(order // 2))
     sections = [_first_order_section(cutoff_hz, band, sample_rate_hz)] if order % 2 else []
     sections += [_second_order_section(cutoff_hz, q, band, sample_rate_hz) for q in qs]
@@ -314,8 +320,8 @@ def crossover_response(block: CrossoverSettings, band: str, frequencies: FloatAr
         else:
             sos = signal.bessel(order, block.freq_hz, btype="lowpass", norm="mag", fs=sample_rate_hz, output="sos")
     elif block.filter_type == 1:
-        half = _butterworth_sos(order // 2, block.freq_hz, band, sample_rate_hz, _LR_HALF_Q)
-        sos = np.concatenate([half, half])
+        sos = np.asarray([_second_order_section(block.freq_hz, q, band, sample_rate_hz)
+                          for q in _LR_EVEN_Q[order]], dtype=np.float64)
     else:
         sos = _butterworth_sos(order, block.freq_hz, band, sample_rate_hz)
     return _sos_response(np.asarray(sos, dtype=np.float64), frequencies, sample_rate_hz, notes=notes)

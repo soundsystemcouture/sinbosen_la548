@@ -478,7 +478,8 @@ def _encode_compressor_ratio(ratio: float) -> bytes:
     # (dyneq_ratio_u16, an offset-then-scale shape), this one has no offset,
     # so the formula alone would accept 0.0. The manufacturer's app limits it
     # to 1..128 (COMPRESSOR_RATIO); factory readback of a disabled compressor
-    # shows 0.0, which decodes but can't be re-sent.
+    # shows 0.0, which decodes but can't be re-sent. The unit plays ratio + 1
+    # (measured); the app shows raw / 10 all the same, so this does too.
     _require_range(ratio, COMPRESSOR_RATIO, "compressor ratio")
     raw = int(round(ratio * 10.0, 6))  # see _encode_volume for why round(x, 6)
     return raw.to_bytes(2, "little")

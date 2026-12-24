@@ -619,7 +619,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument(
         "--release-time", type=float, required=True, metavar="MS", dest="release_time", help="minimum 50 ms"
     )
-    p_comp.add_argument("--ratio", type=float, required=True, metavar="N", help="N:1, minimum 0.0")
+    p_comp.add_argument(
+        "--ratio", type=float, required=True, metavar="N", help="1 to 128; the unit plays one more: 4 compresses 5:1"
+    )
     p_comp.add_argument("--threshold", type=float, required=True, metavar="DB", help="minimum -60 dB")
     comp_enable = p_comp.add_mutually_exclusive_group(required=True)
     comp_enable.add_argument("--enable", dest="enabled", action="store_true")

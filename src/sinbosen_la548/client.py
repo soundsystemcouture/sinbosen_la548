@@ -278,16 +278,20 @@ class Client:
         """Read the unit's level meters: inputs A-D, then outputs 1-8.
 
         They come in the HandShake (0xA1) reply the keepalive already
-        fetches; this sends one more and changes no setting. The value can be
-        up to one keepalive interval (180 ms) old. A meter with no signal
-        reads -120 or -200.
+        fetches; this sends one more and changes no setting. A meter with no
+        signal reads -120 or -200. An output meter is a DSP level: it can
+        move while the analog output is silent.
 
-        The positions of inputs A and B and outputs 1 and 2 are confirmed on
-        hardware; the other eight are inferred from the pattern
-        (docs/PROTOCOL.md, "Keepalive and meter levels"). How the scale
-        relates to analog level or to the dynamics thresholds has not been
-        measured. An output meter is a DSP level: it can move while the
-        analog output is silent.
+        One read is not a level. The unit refreshes the meters every 90 ms
+        from an average only about 0.3 ms long, so a steady low tone reads
+        several dB apart depending on where in its cycle the refresh lands.
+        Average `10 ** (dB / 10)` over several reads. That mean is on the
+        same scale as the compressor and limiter thresholds.
+
+        The positions of inputs A and B and outputs 1-3 are confirmed on
+        hardware; the other seven are inferred from the pattern. See
+        docs/PROTOCOL.md, "Keepalive and meter levels", for the scale in dBu
+        and which tones to avoid.
 
         Refused over USB, where a HandShake disables the front-panel volume
         knob until the cable is replugged.
@@ -617,8 +621,11 @@ class Client:
         as independent per-field frames (data_id 14-18). All fields are
         always required, matching `set_xover`/`set_eq_band`/
         `set_dynamic_eq_band`'s "whole struct, no partial update"
-        precedent. `ratio` is a plain "N:1" value (e.g. `4.0` for 4:1) -
-        a different formula than Limiter/Expander's ratio wire slot.
+        precedent. `ratio` is the number the manufacturer's app shows, but
+        the unit plays one more: `4.0` compresses 5:1, and `1.0`, the lowest,
+        still about 2:1. For a true N:1, pass N - 1 (docs/PROTOCOL.md, "How
+        the compressor and limiter play"). It is encoded differently from
+        the Expander's ratio, which plays as set.
         Each field is bounded by the manufacturer's app's control limits
         (threshold -60..+20 dB, start 0.3..200 ms, release 50..5000 ms,
         ratio 1..128; docs/PROTOCOL.md, "Value bounds"); values outside them

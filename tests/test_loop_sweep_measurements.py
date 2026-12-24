@@ -18,15 +18,9 @@ from sinbosen_la548.settings import CrossoverSettings, EQBandSettings  # noqa: E
 
 MEASUREMENTS = json.loads((Path(__file__).parent / "fixtures" / "loop_sweep_measurements.json").read_text())
 
-DB_TOLERANCE, PHASE_TOLERANCE = 0.015, 0.15
-# The sweep starts at 15 Hz, so the lowest corners carry the method's own error near 20 Hz.
+DB_TOLERANCE, PHASE_TOLERANCE = 0.012, 0.06
 # Bessel low-pass still uses the ideal Bessel, which the device does not quite follow.
-LOOSER = {
-    "hp-lr2-26": (0.015, 0.45),
-    "hp-lr2-43": (0.025, 0.15),
-    "hp-lr6-26": (0.015, 0.45),
-    "lp-bessel24-1000": (0.06, 0.65),
-}
+LOOSER = {"lp-bessel24-1000": (0.06, 0.65)}
 
 
 def _model(case, frequencies):

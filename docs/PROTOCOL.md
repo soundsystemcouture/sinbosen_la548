@@ -179,13 +179,34 @@ values, the unit's signal meters. `Client.read_meters()` returns them.
 | 0, 1 | inputs A, B | **Confirmed on hardware**: each moved only with a tone on its own input |
 | 2, 3 | inputs C, D | Inferred from the pattern |
 | 4, 5 | outputs 1, 2 | **Confirmed on hardware**: with A routed to output 1 and B to output 2, each followed its own input's tone |
-| 6-11 | outputs 3-8 | Inferred: at rest, the two outputs with no route read -120 and the four routed from a silent input read -200 |
+| 6 | output 3 | **Confirmed on hardware**: read -120 with no route, and input A's level once A was routed to it |
+| 7-11 | outputs 4-8 | Inferred: at rest, output 4 with no route read -120 and the four routed from a silent input read -200 |
 | 12-14 | unknown | Always read 0.0 |
 
-A silent input also reads exactly -200.0 (`00 00 48 c3`). The values are in dB
-on the unit's own scale. How that scale relates to analog level, or to the
-compressor and limiter thresholds, has not been measured. The output meters
-are DSP levels: they can move while the analog output is silent.
+A silent input also reads exactly -200.0 (`00 00 48 c3`). The output meters
+are DSP levels, taken after the output's limiter: they can move while the
+analog output is silent.
+
+**A single read is not a level.** The unit refreshes all meters together every
+90 ms on its own clock, however often it is asked. Each value is
+`10*log10` of a running mean square with a time constant of about 0.3 ms.
+There is no peak hold and no slow decay. An average that short still swings
+at twice the tone's frequency: a steady 200 Hz tone reads anywhere from 6.8 dB
+under to 2.5 dB over its mean, depending on where in the cycle the refresh
+lands. Worse, 18 whole cycles of 200 Hz fit in 90 ms, so successive reads land
+on nearly the same spot: they look steady for seconds, then jump. (**Observed**
+over 286 steps of a 200 Hz tone; other frequencies follow from the model.)
+
+To read a level, average `10**(dB/10)` over several reads, not the dB values,
+and pick a tone for which `2 * Hz * 0.09` is not close to a whole number (201 Hz,
+not 200 or 1000).
+
+The scale, measured with a 200 Hz tone:
+
+- The mean reading is the level at an output's XLR in dBu plus 6.7 dB, with the
+  output at 0 dB gain (one output, against a multimeter).
+- The compressor and limiter thresholds are on the same scale; see "How the
+  compressor and limiter play".
 
 ### Connect sequence
 
@@ -610,7 +631,7 @@ ranges (for example a disabled compressor stores ratio 0 and threshold
 | Attack (start) time, all dynamics | 0.3-200 ms |
 | Release time, all dynamics | 50-5000 ms |
 | Ratio: Expander, Dynamic EQ | 1-20 |
-| Ratio: Compressor | 1-128 |
+| Ratio: Compressor | 1-128 (the unit plays one more) |
 | Limiter detection type | 0 (average/RMS), 1 (peak) |
 | Mix crosspoint | input 0-3, output 0-7 |
 | Input source select | 0-3 |
@@ -689,7 +710,7 @@ Linkwitz-Riley selections (6, 18, 30, 42 dB/oct) are nonstandard firmware
 modes, not invalid values; they measure approximately -6 dB at the
 configured frequency. Butterworth 12 and 24 and Linkwitz-Riley 24 and 48
 use rounded section Qs, so Linkwitz-Riley 48 sits at -5.62 dB, not -6.02 dB,
-at the configured frequency. Bessel filters sit at -3 dB at the configured cutoff
+at the configured frequency (see [FILTER_MODELS.md](FILTER_MODELS.md)). Bessel filters sit at -3 dB at the configured cutoff
 for both HP and LP (magnitude-normalised). Bessel low-pass matches a
 magnitude-normalised Bessel model within about 0.01-0.09 dB over
 500 Hz-4 kHz; Bessel high-pass needs calibrated first- and second-order
@@ -963,7 +984,7 @@ Per block:
 ```
 Compressor (module_id 40, outputs; input writes refused):
   threshold:      raw = int((dB + 60) * 2)          -60 to +20 dB
-  ratio:          raw = int(ratio * 10)  ("N:1")     1-128
+  ratio:          raw = int(ratio * 10)             1-128; plays ratio + 1, see below
   detection type: unused, sent as 0
 
 Limiter (module_id 41, outputs only):
@@ -1002,8 +1023,48 @@ a +340 dB threshold. Those values decode, but the encoder rejects them, so
 set valid values before enabling the block.
 
 Limiter detection type was identified with repeated equal-peak sine and
-17.23 dB crest-factor burst captures: 0 responds to average level, 1 to
+17.23 dB crest-factor burst captures: 0 responds to average level, 1 more to
 peaks. `limiter_struct` rejects any other value.
+
+#### How the compressor and limiter play
+
+**The compressor plays one more than its ratio setting.** Static curves of a
+200 Hz tone, stepped over 42 dB, through output compressors:
+
+| Ratio set | Raw | Plays |
+| --- | --- | --- |
+| 2 | 20 | 3.00:1 |
+| 4 | 40 | 5.00:1 and 5.04:1 (thresholds -30 and -10 dB) |
+| 10 | 100 | 11.02:1 |
+
+The encoding is not at fault: the manufacturer's app shows `raw / 10` too, so
+a 4 here is a 4 there. The library keeps that number. For a true N:1, set
+N - 1. The lowest setting, 1, is not neutral but plays about 2:1: on an earlier
+main board it took 5.2 dB off a tone 10 dB over the threshold. The expander is
+not affected: its 2 plays 2:1.
+
+**Observed** on outputs:
+
+- Both blocks have a hard knee. Above it the limiter plays about 130:1.
+- The limiter acts last, after the output's gain, EQ and crossovers. The
+  compressor's place was not checked.
+- Thresholds are on the meters' scale. The table gives how far a tone's level on
+  that scale (dBu + 6.7) is above the threshold when the block starts to act.
+  The limiter's 200 Hz figures hold within 0.1 dB for thresholds from -40 to
+  +10 dB. Nothing below 200 Hz has been measured.
+
+| Detector | 200 Hz | 1 kHz |
+| --- | --- | --- |
+| Limiter, type 0 (average) | 0.0 dB | +0.9 dB |
+| Limiter, type 1 (peak) | -1.3 dB | +0.7 dB |
+| Compressor | -0.2 dB | +0.7 dB |
+
+- Type 1 is not a true peak detector. It takes pink noise, whose peaks were
+  capped 12 dB over its RMS, as only 1.6 dB louder than a sine of the same RMS;
+  a peak detector would say about 9 dB. Do not rely on it to hold peaks.
+- Attack, to 63%: about 3 ms at a setting of 0.3 ms, 8-12 ms at 3 ms, and
+  about twice the setting at 30 and 200 ms. Release, to 63%: about 115 ms at
+  50 ms, and 0.7 to 0.9 times the setting at 500 and 5000 ms.
 
 **Confirmed on hardware.**
 `hardware_test/test_a0_dynamics_wire_format.py` (readback diffs): output
@@ -1695,8 +1756,9 @@ These pitfalls produced false results during hardware testing:
 - Linkage (header byte 2): semantics and group mapping.
 - Version/machine-model byte: requests use 10 and replies have shown 10
   and 19; other values are unmapped.
-- HandShake reply: the meters of inputs C and D and outputs 3-8 are inferred,
-  not confirmed; values 12-14 and the relation to analog level are unknown.
+- HandShake reply: the meters of inputs C and D and outputs 4-8 are inferred,
+  not confirmed; values 12-14 are unknown.
+- Compressor and limiter below 200 Hz: where the knee sits is unmeasured.
 - Settings snapshot: many inner fields remain unresolved (for example two
   base-block bytes).
 - EQ slope values other than 0/1 for non-shelf types; Dynamic EQ types 3

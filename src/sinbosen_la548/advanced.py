@@ -22,7 +22,8 @@ BLOCK_NAMES = {"compressor": "Compressor", "limiter": "Limiter", "expander": "Ex
                "dyneq": "Dynamic EQ", "input_source": "Input source", "frequency_shifter": "Frequency shifter",
                "fir": "FIR parameters"}
 HELP = {
-    "compressor": "Output compressor. Dynamics depend on signal level and are shown separately from static plots.",
+    "compressor": "Output compressor. The unit plays one more than the ratio set: 4 compresses 5:1, and 1 still 2:1. "
+                  "Dynamics depend on signal level and are shown separately from static plots.",
     "limiter": "Output limiter. Detection 0 is average-sensitive; 1 is peak-sensitive.",
     "expander": "Input expander. Disabled readback can be outside editable ranges; set valid values before staging.",
     "dyneq": "Input dynamic EQ: types 0 EQ, 1 low shelf, 2 high shelf, 3 AllPass1, 4 AllPass2; "

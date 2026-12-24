@@ -172,6 +172,8 @@ readback may contain out-of-range dynamics values: replace those with valid valu
 before staging that block. A compressor or expander whose unused detection byte is
 not 0 is refused, because a write would overwrite it. A limiter write sets the
 limiter's unused ratio slot to 0; factory limiters store another value there.
+The compressor's ratio is the number the manufacturer's app shows, but the unit
+plays one more: 4 compresses 5:1, and 1, the lowest, still about 2:1.
 
 Block descriptions explain verified enums and remaining uncertainty, including
 which FIR frequency field is the low-pass and high-pass corner. On the DA0408X,

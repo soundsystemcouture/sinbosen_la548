@@ -197,9 +197,12 @@ lands. Worse, 18 whole cycles of 200 Hz fit in 90 ms, so successive reads land
 on nearly the same spot: they look steady for seconds, then jump. (**Observed**
 over 286 steps of a 200 Hz tone; other frequencies follow from the model.)
 
-To read a level, average `10**(dB/10)` over several reads, not the dB values,
-and pick a tone for which `2 * Hz * 0.09` is not close to a whole number (201 Hz,
-not 200 or 1000).
+To read a level, average `10**(dB/10)`, not the dB values, and pick a tone for
+which `2 * Hz * 0.09` is not close to a whole number (201 Hz, not 50, 100, 200 or
+1000). Five reads are too few: at 30 Hz, thirteen averages of about five reads
+each spread over 4.7 dB. By the model, about 20 reads come within 1 dB of the
+level for such tones from 30 to 120 Hz. That takes 3.6 s: with a 100 ms pause
+after each, reads arrived about every 180 ms.
 
 The scale, measured with a 200 Hz tone:
 
@@ -207,6 +210,12 @@ The scale, measured with a 200 Hz tone:
   output at 0 dB gain (one output, against a multimeter).
 - The compressor and limiter thresholds are on the same scale; see "How the
   compressor and limiter play".
+- **An output clips at +20 on this scale**: a sine of +13.3 dBu (3.6 V RMS, 5.1 V
+  peak). With no limiter, 200 Hz tones due at +13.7, +14.7 and +16.7 dBu came
+  back 0.09, 0.6 and 2.0 dB low on outputs 1 and 2. All fit one flat clip at
+  +13.33 dBu within 0.004 dB, in the fundamental and in the total level. A +6 dB
+  bell in the output's EQ took them there; the input, at up to +17.4, did not
+  clip. Where an input does has not been measured.
 
 ### Connect sequence
 
@@ -1033,31 +1042,34 @@ peaks. `limiter_struct` rejects any other value.
 
 | Ratio set | Raw | Plays |
 | --- | --- | --- |
+| 1 | 10 | 2.04:1 (2.01:1 at 60 Hz) |
 | 2 | 20 | 3.00:1 |
 | 4 | 40 | 5.00:1 and 5.04:1 (thresholds -30 and -10 dB) |
 | 10 | 100 | 11.02:1 |
 
 The encoding is not at fault: the manufacturer's app shows `raw / 10` too, so
 a 4 here is a 4 there. The library keeps that number. For a true N:1, set
-N - 1. The lowest setting, 1, is not neutral but plays about 2:1: on an earlier
-main board it took 5.2 dB off a tone 10 dB over the threshold. The expander is
-not affected: its 2 plays 2:1.
+N - 1. The lowest setting, 1, is not neutral, so to take the compressor out of the
+way, switch it off. The expander is not affected: its 2 plays 2:1.
 
 **Observed** on outputs:
 
 - Both blocks have a hard knee. Above it the limiter plays about 130:1.
 - The limiter acts last, after the output's gain, EQ and crossovers. The
-  compressor's place was not checked.
+  compressor also acts after the output's gain and EQ; its place relative to the
+  crossovers was not checked.
 - Thresholds are on the meters' scale. The table gives how far a tone's level on
   that scale (dBu + 6.7) is above the threshold when the block starts to act.
   The limiter's 200 Hz figures hold within 0.1 dB for thresholds from -40 to
-  +10 dB. Nothing below 200 Hz has been measured.
+  +10 dB. The figures below 200 Hz were taken at a threshold of 0 dB. A bass tone
+  reads louder than a 200 Hz one of the same level, so both blocks act a little
+  early on it, never late.
 
-| Detector | 200 Hz | 1 kHz |
-| --- | --- | --- |
-| Limiter, type 0 (average) | 0.0 dB | +0.9 dB |
-| Limiter, type 1 (peak) | -1.3 dB | +0.7 dB |
-| Compressor | -0.2 dB | +0.7 dB |
+| Detector | 30 Hz | 40 Hz | 60 Hz | 80 Hz | 120 Hz | 200 Hz | 1 kHz |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Limiter, type 0 (average) | -0.6 dB | -0.5 dB | -0.3 dB | -0.3 dB | -0.1 dB | 0.0 dB | +0.9 dB |
+| Limiter, type 1 (peak) | -1.5 dB | -1.5 dB | -1.5 dB | -1.5 dB | -1.4 dB | -1.3 dB | +0.7 dB |
+| Compressor | -1.5 dB | -1.2 dB | -0.9 dB | -0.8 dB | -0.5 dB | -0.2 dB | +0.7 dB |
 
 - Type 1 is not a true peak detector. It takes pink noise, whose peaks were
   capped 12 dB over its RMS, as only 1.6 dB louder than a sine of the same RMS;
@@ -1758,7 +1770,9 @@ These pitfalls produced false results during hardware testing:
   and 19; other values are unmapped.
 - HandShake reply: the meters of inputs C and D and outputs 4-8 are inferred,
   not confirmed; values 12-14 are unknown.
-- Compressor and limiter below 200 Hz: where the knee sits is unmeasured.
+- Compressor and limiter below 30 Hz and above 1 kHz: where the knee sits is
+  unmeasured. So is the compressor's place relative to the crossovers.
+- The level at which an input clips.
 - Settings snapshot: many inner fields remain unresolved (for example two
   base-block bytes).
 - EQ slope values other than 0/1 for non-shelf types; Dynamic EQ types 3

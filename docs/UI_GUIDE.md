@@ -101,8 +101,8 @@ Coefficients are estimates: RBJ peaking (Q-corrected against hardware), measured
 first- and second-order allpass/a negative-gain notch (with its measured
 bandwidth switch at -6 dB), Butterworth and even-order Linkwitz–Riley with the
 unit's own rounded section Qs, measured firmware-specific odd-order
-Linkwitz–Riley sections, magnitude-normalized Bessel low-pass, and Bessel
-high-pass sections calibrated against the LA548. See
+Linkwitz–Riley sections, the unit's own rounded Bessel low-pass sections, and
+Bessel high-pass sections calibrated against the LA548. See
 [FILTER_MODELS.md](FILTER_MODELS.md) for measurement coverage and limits.
 The models run at 96 kHz, the DSP rate confirmed on hardware (see
 [PROTOCOL.md](PROTOCOL.md) "Sample rate and clock offset"), with coefficients

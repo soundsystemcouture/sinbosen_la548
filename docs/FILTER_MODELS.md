@@ -37,12 +37,17 @@ assumption. It changes them by less than 0.0001 dB, too little to measure.
 ## Butterworth and even-order Linkwitz–Riley: rounded section Qs
 
 On paper, an even-order Linkwitz–Riley filter is a Butterworth of half the
-order applied twice. The unit's section Qs are not quite the textbook values:
+order applied twice. The unit's section Qs are not quite the textbook values.
+Butterworth's are rounded to two decimals:
 
 | Mode | Textbook Q | Unit's Q | At the corner |
 | --- | --- | --- | --- |
 | Butterworth 12 | 0.7071 | **0.71** | -2.975 dB, not -3.010 |
 | Butterworth 24 | 1.3066, 0.5412 | **1.31, 0.54** | -3.007 dB |
+| Butterworth 30 | first order, 0.6180, 1.6180 | first order, **0.62, 1.62** | -2.972 dB |
+| Butterworth 36 | 0.5176, 0.7071, 1.9319 | **0.52, 0.71, 1.93** | -2.944 dB |
+| Butterworth 42 | first order, 0.5550, 0.8019, 2.2470 | first order, **0.55, 0.80, 2.25** | -3.098 dB |
+| Butterworth 48 | 0.5098, 0.6013, 0.8999, 2.5629 | **0.51, 0.60, 0.90, 2.56** | -3.036 dB |
 | Linkwitz–Riley 24 | 0.7071, twice | **0.71**, twice | -5.950 dB, not -6.021 |
 | Linkwitz–Riley 48 | 1.3066, 0.5412, twice | **1.34, 0.54**, twice | -5.620 dB, not -6.021 |
 | Linkwitz–Riley 36 | first order and 1.0, twice | **0.5**, and 1.0 twice | -6.021 dB |
@@ -68,17 +73,16 @@ Every fit came out within 0.0005 of the value above. Butterworth high-passes at
 recordings of Butterworth 12 and 24 and Linkwitz–Riley 24 at 1 kHz, from
 another main board and another audio interface, agree.
 
-**Butterworth 6, 18, 30, 36, 42 and 48 have not been measured** and use the
-textbook sections. Butterworth 18's Q of 1.0 is the one Linkwitz–Riley 36 uses.
-If the unit rounds the others to two decimals, as it does at 12 and 24 dB/oct,
-the model is off by up to 0.07 dB at the corner of the steeper ones.
+Butterworth 18 is a first-order section and one of Q 1.0, as in the textbook.
+Butterworth 30 to 48 were checked as low-passes at 1 kHz and high-passes at
+100 Hz, with nothing fitted. **Butterworth 6 has not been measured**; the model
+uses the textbook first-order section.
 
-`tests/fixtures/loop_sweep_measurements.json` retains 100 sweeps: high-passes
+`tests/fixtures/loop_sweep_measurements.json` retains 125 sweeps: high-passes
 from 26 Hz to 5 kHz, low-passes from 70 Hz to 10 kHz, second-order allpasses
 down to 25 Hz, bells, shelves and notches. Between 20 Hz and 20 kHz, wherever
-the filter passes more than -20 dB, the model matches 99 of them within
-0.011 dB / 0.05 degrees. The other is Bessel low-pass 24 (see "Bessel
-low-pass" below).
+the filter passes more than -20 dB, the model matches every one within
+0.011 dB / 0.05 degrees.
 
 ## Delay: whole samples
 
@@ -166,15 +170,36 @@ are excluded because their noise-dominated phase cannot validate filter
 coefficients. These bounds do not certify other sample rates, every cutoff,
 or different hardware/firmware. The model uses 96 kHz.
 
-## Bessel low-pass: ideal, with a small known error
+## Bessel low-pass: rounded, and two ways of scaling
 
-Bessel low-pass uses scipy's magnitude-normalized Bessel. At 1 kHz the 12 dB/oct
-slope matches within 0.006 dB. The 24 dB/oct slope is off by up to
-0.048 dB / 0.55 degrees, and by the same amount on two main boards, so the unit
-has its own sections here too. They are not the high-pass table mirrored, which
-misses by 1 dB. Correcting it needs recordings at other cutoffs and slopes: one
-cutoff cannot show whether the section frequencies scale before or after
-prewarping.
+Each section is `1 / (1 + a*s + b*s²)`, where `s = 1` at the cutoff times the
+slope's scale. The poles are those of a Bessel filter that is about -3 dB at the
+cutoff, with rounded constants:
+
+| Slope | Scale | `a, b` of each section |
+| --- | --- | --- |
+| 6 dB/oct | 1 | 1, 0 |
+| 12 dB/oct | 1/1.3616541287 | 1, 0.3333333333 |
+| 18 dB/oct | 1/1.75567236868 | 0.5693712514, 0.154812441; 0.430628846, 0 |
+| 24 dB/oct | 1/2.1139176749 | 0.369, 0.087858766; 0.6278294896, 0.109408 |
+| 30 dB/oct | 1 | 0.6656, 0; 1.1402, 0.4128; 0.6216, 0.3245 |
+| 36 dB/oct | 1 | 1.2217, 0.3887; 0.9686, 0.3505; 0.5131, 0.2756 |
+| 42 dB/oct | 1 | 0.5937, 0; 1.0944, 0.3395; 0.8304, 0.3011; 0.4332, 0.2381 |
+| 48 dB/oct | 1/3.17961723751 | 0.117235677, 0.02064747; 0.226516664, 0.0259273886; 0.3067559, 0.0294683265; 0.3494916166, 0.031272257 |
+
+Two things set it apart from a textbook digital Bessel:
+
+- **The scale applies before prewarping.** Multiply the cutoff by the scale, then
+  prewarp: `k = tan(pi * fc * scale / fs)`. A textbook design prewarps `fc` and
+  scales the result. The two agree at 1 kHz, but at 8 kHz the textbook one is off
+  by 0.16, 0.37, 0.58 and 0.97 dB for 12, 18, 24 and 48 dB/oct. The slopes with
+  no scale have no such difference.
+- **24 dB/oct uses 0.369** where the exact figure is 0.3708. That alone moves it
+  by 0.05 dB / 0.55 degrees at any cutoff, and puts the cutoff at -2.96 dB.
+
+Nothing was fitted to the recordings. Every slope at 1 kHz, 12 to 48 dB/oct at
+8 kHz, and 24 and 48 dB/oct at 100 Hz match within 0.011 dB / 0.05 degrees.
+The high-pass is not this table mirrored.
 
 ## Odd-order Linkwitz–Riley: firmware-specific sections
 
@@ -184,8 +209,12 @@ four odd selections (6, 18, 30, and 42 dB/oct) are active and are
 approximately -6 dB at the configured crossover.
 
 The model uses the following constants, checked against simultaneous-reference
-audio measurements. The 6 dB mode is a first-order filter whose pole is scaled
-by 1.732 for HP and by its reciprocal for LP. Higher odd orders add an unshifted
+audio measurements. The 6 dB mode is a first-order filter whose prewarped pole
+is scaled by 1.732 for HP and by its reciprocal for LP, so both sides are -6 dB
+at the crossover at any cutoff. Scaling before prewarping would give the same
+filter at 1 kHz, the only cutoff measured, but differ by up to 0.4 dB at 8 kHz
+and 2.1 dB at 16 kHz: **the 6 dB mode above 1 kHz has not been confirmed**.
+Higher odd orders add an unshifted
 first-order section and these second-order damping constants, where
 `Q = 1/(2*damping)`:
 

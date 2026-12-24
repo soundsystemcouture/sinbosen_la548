@@ -19,8 +19,6 @@ from sinbosen_la548.settings import CrossoverSettings, EQBandSettings  # noqa: E
 MEASUREMENTS = json.loads((Path(__file__).parent / "fixtures" / "loop_sweep_measurements.json").read_text())
 
 DB_TOLERANCE, PHASE_TOLERANCE = 0.012, 0.06
-# Bessel low-pass still uses the ideal Bessel, which the device does not quite follow.
-LOOSER = {"lp-bessel24-1000": (0.06, 0.65)}
 
 
 def _model(case, frequencies):
@@ -35,11 +33,10 @@ def _model(case, frequencies):
 def test_response_matches_recorded_sweep(case):
     points = np.asarray(case["points"], dtype=float)
     response = _model(case, points[:, 0])
-    db_tolerance, phase_tolerance = LOOSER.get(case["id"], (DB_TOLERANCE, PHASE_TOLERANCE))
     assert response.complete
-    assert np.max(np.abs(response.magnitude_db - points[:, 1])) < db_tolerance
+    assert np.max(np.abs(response.magnitude_db - points[:, 1])) < DB_TOLERANCE
     phase_error = (response.phase_deg - points[:, 2] + 180) % 360 - 180
-    assert np.max(np.abs(phase_error)) < phase_tolerance
+    assert np.max(np.abs(phase_error)) < PHASE_TOLERANCE
 
 
 @pytest.mark.parametrize("setting,measured", MEASUREMENTS["delays_ms"])

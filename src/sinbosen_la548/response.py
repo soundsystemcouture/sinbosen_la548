@@ -42,11 +42,37 @@ _LR_ODD_DAMPING: dict[int, tuple[float, ...]] = {
     7: (0.453134315, 0.92592592593, 0.453134315),
 }
 
-# Section Qs the LA548 uses in place of the textbook Butterworth values, by
-# order: 0.7071, and 1.3066 / 0.5412. Fitted to HP/LP captures at up to six
-# cutoffs. Orders without an entry use the textbook Qs: Linkwitz-Riley 36 has
-# the same 1.0 as order 3; orders 5-8 are unmeasured.
-_BUTTERWORTH_Q: dict[int, tuple[float, ...]] = {2: (0.71,), 4: (1.31, 0.54)}
+# Bessel low-pass sections, by order: (frequency scale, the (a, b) of each
+# section 1/(1 + a*s + b*s^2)), with s = 1 at cutoff * scale. The scale applies
+# BEFORE digital prewarping, which matters from about 2 kHz up. Orders 1 and
+# 5-7 are written for the -3 dB cutoff itself and have no scale. b = 0 is a
+# first-order section. These are the LA548's own constants, a rounded Bessel
+# (order 4's first a is 0.369, not 0.3708), checked against 17 captures.
+_BESSEL_LP_SECTIONS: dict[int, tuple[float, tuple[tuple[float, float], ...]]] = {
+    1: (1.0, ((1.0, 0.0),)),
+    2: (1 / 1.3616541287, ((1.0, 0.3333333333),)),
+    3: (1 / 1.75567236868, ((0.5693712514, 0.154812441), (0.430628846, 0.0))),
+    4: (1 / 2.1139176749, ((0.369, 0.087858766), (0.6278294896, 0.109408))),
+    5: (1.0, ((0.6656, 0.0), (1.1402, 0.4128), (0.6216, 0.3245))),
+    6: (1.0, ((1.2217, 0.3887), (0.9686, 0.3505), (0.5131, 0.2756))),
+    7: (1.0, ((0.5937, 0.0), (1.0944, 0.3395), (0.8304, 0.3011), (0.4332, 0.2381))),
+    8: (1 / 3.17961723751, ((0.117235677, 0.02064747), (0.226516664, 0.0259273886),
+                            (0.3067559, 0.0294683265), (0.3494916166, 0.031272257))),
+}
+
+# Section Qs of the LA548's Butterworth, by order: the textbook values rounded
+# to two decimals (0.71 for 0.7071). Odd orders add a first-order section.
+# Checked against HP/LP captures of every order from 2 up.
+_BUTTERWORTH_Q: dict[int, tuple[float, ...]] = {
+    1: (),
+    2: (0.71,),
+    3: (1.0,),
+    4: (1.31, 0.54),
+    5: (0.62, 1.62),
+    6: (0.52, 0.71, 1.93),
+    7: (0.55, 0.8, 2.25),
+    8: (0.51, 0.6, 0.9, 2.56),
+}
 # Even-order Linkwitz-Riley, by order: second-order sections only. Orders 2 and
 # 6 run their two first-order halves as one section of Q 0.5, which rounds
 # differently in single precision and so shows below about 70 Hz. Order 8's
@@ -253,8 +279,10 @@ def eq_response(band: EQBandSettings, frequencies: FloatArray, *, sample_rate_hz
     return _sos_response(sos, frequencies, sample_rate_hz, notes=notes)
 
 
-def _first_order_section(cutoff_hz: float, band: str, sample_rate_hz: int) -> list[float]:
-    t = np.tan(np.pi * cutoff_hz / sample_rate_hz)
+def _first_order_section(cutoff_hz: float, band: str, sample_rate_hz: int, *,
+                         warped_scale: float = 1.0) -> list[float]:
+    """`warped_scale` moves the corner after prewarping; scale `cutoff_hz` to move it before."""
+    t = warped_scale * np.tan(np.pi * cutoff_hz / sample_rate_hz)
     b = [1 / (1 + t), -1 / (1 + t)] if band == "hp" else [t / (1 + t), t / (1 + t)]
     return [*b, 0, 1, (t - 1) / (t + 1), 0]
 
@@ -275,20 +303,33 @@ def _bessel_highpass_sos(order: int, cutoff_hz: float, sample_rate_hz: int) -> F
     ], dtype=np.float64)
 
 
+def _bessel_lowpass_sos(order: int, cutoff_hz: float, sample_rate_hz: int) -> FloatArray:
+    scale, coefficients = _BESSEL_LP_SECTIONS[order]
+    k = np.tan(np.pi * cutoff_hz * scale / sample_rate_hz)
+    sections: list[list[float]] = []
+    for a, b in coefficients:
+        if not b:
+            sections.append(_first_order_section(cutoff_hz * scale, "lp", sample_rate_hz, warped_scale=1 / a))
+            continue
+        a0 = k * k + a * k + b
+        gain = k * k / a0
+        sections.append([gain, 2 * gain, gain, 1, 2 * (k * k - b) / a0, (k * k - a * k + b) / a0])
+    return np.asarray(sections, dtype=np.float64)
+
+
 def _butterworth_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int) -> FloatArray:
-    qs = _BUTTERWORTH_Q.get(order) or tuple(
-        1 / (2 * np.sin(np.pi * (2 * k + 1) / (2 * order))) for k in range(order // 2))
     sections = [_first_order_section(cutoff_hz, band, sample_rate_hz)] if order % 2 else []
-    sections += [_second_order_section(cutoff_hz, q, band, sample_rate_hz) for q in qs]
+    sections += [_second_order_section(cutoff_hz, q, band, sample_rate_hz) for q in _BUTTERWORTH_Q[order]]
     return np.asarray(sections, dtype=np.float64)
 
 
 def _lr_odd_sos(order: int, cutoff_hz: float, band: str, sample_rate_hz: int) -> FloatArray:
     # The 6 dB/oct mode moves the HP and LP poles in opposite directions so
-    # both sides are -6 dB at the configured crossover.  Higher odd orders use
-    # an unshifted first-order section followed by the _LR_ODD_DAMPING biquads.
+    # both sides are -6 dB at the configured crossover, whatever its frequency:
+    # the shift comes after prewarping.  Higher odd orders use an unshifted
+    # first-order section followed by the _LR_ODD_DAMPING biquads.
     first_scale = (1.732 if band == "hp" else 1 / 1.732) if order == 1 else 1.0
-    sections = [_first_order_section(cutoff_hz * first_scale, band, sample_rate_hz)]
+    sections = [_first_order_section(cutoff_hz, band, sample_rate_hz, warped_scale=first_scale)]
     sections += [_second_order_section(cutoff_hz, 1 / (2 * damping), band, sample_rate_hz)
                  for damping in _LR_ODD_DAMPING.get(order, ())]
     return np.asarray(sections, dtype=np.float64)
@@ -318,7 +359,7 @@ def crossover_response(block: CrossoverSettings, band: str, frequencies: FloatAr
             notes = ("Bessel highpass uses sections calibrated against LA548 hardware; "
                      "see docs/FILTER_MODELS.md for the measured ranges.",)
         else:
-            sos = signal.bessel(order, block.freq_hz, btype="lowpass", norm="mag", fs=sample_rate_hz, output="sos")
+            sos = _bessel_lowpass_sos(order, block.freq_hz, sample_rate_hz)
     elif block.filter_type == 1:
         sos = np.asarray([_second_order_section(block.freq_hz, q, band, sample_rate_hz)
                           for q in _LR_EVEN_Q[order]], dtype=np.float64)

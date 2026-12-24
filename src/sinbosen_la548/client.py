@@ -285,8 +285,9 @@ class Client:
         One read is not a level. The unit refreshes the meters every 90 ms
         from an average only about 0.3 ms long, so a steady low tone reads
         several dB apart depending on where in its cycle the refresh lands.
-        Average `10 ** (dB / 10)` over several reads. That mean is on the
-        same scale as the compressor and limiter thresholds.
+        Average `10 ** (dB / 10)` over about 20 reads. That mean is on the
+        same scale as the compressor and limiter thresholds, and an output
+        clips at +20 on it.
 
         The positions of inputs A and B and outputs 1-3 are confirmed on
         hardware; the other seven are inferred from the pattern. See

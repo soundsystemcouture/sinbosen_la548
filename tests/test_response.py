@@ -64,6 +64,8 @@ def test_shelf_limits(type, low, high):
 # section Qs. Only the first-order and Q 1 cases sit at the textbook -3/-6 dB.
 @pytest.mark.parametrize("family,slope,corner_gain", [
     (0, 6, 0.5 ** 0.5), (0, 12, 0.71), (0, 18, 0.5 ** 0.5), (0, 24, 1.31 * 0.54),
+    (0, 30, 0.5 ** 0.5 * 0.62 * 1.62), (0, 36, 0.52 * 0.71 * 1.93),
+    (0, 42, 0.5 ** 0.5 * 0.55 * 0.8 * 2.25), (0, 48, 0.51 * 0.6 * 0.9 * 2.56),
     (1, 12, 0.5), (1, 24, 0.71 ** 2), (1, 36, 0.5), (1, 48, (1.34 * 0.54) ** 2),
 ])
 @pytest.mark.parametrize("name", ["hp", "lp"])
@@ -74,12 +76,14 @@ def test_crossover_corner(family, slope, corner_gain, name):
     assert response.magnitude_db[0 if name == "hp" else 2] < -3 * slope
 
 
-@pytest.mark.parametrize("slope", [30, 36, 42, 48])
-@pytest.mark.parametrize("name", ["hp", "lp"])
-def test_unmeasured_butterworth_slopes_stay_textbook(slope, name):
-    response = crossover_response(CrossoverSettings(1000, 0, slope, True, b""), name,
-                                  np.array([500.0, 1000.0, 2000.0]))
-    assert response.magnitude_db[1] == pytest.approx(-3.0103, abs=1e-3)
+@pytest.mark.parametrize("fc", [100, 1000, 8000, 16000])
+def test_lr6_sides_meet_at_minus_6_db_at_any_cutoff(fc):
+    # The sides' poles are moved apart by 1.732 after prewarping; moving them
+    # before it leaves the 16 kHz crossover point up to 2 dB off.
+    f = np.array([fc / 2, fc, fc * 1.1])
+    for name in ("hp", "lp"):
+        response = crossover_response(CrossoverSettings(fc, 1, 6, True, b""), name, f)
+        assert response.magnitude_db[1] == pytest.approx(-20 * np.log10(np.hypot(1, 1.732)), abs=1e-3)
 
 
 @pytest.mark.parametrize("name", ["hp", "lp"])
